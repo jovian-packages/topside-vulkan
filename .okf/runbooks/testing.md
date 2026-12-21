@@ -1,25 +1,53 @@
 ---
 type: Runbook
 title: Testing
-description: On the card, pixels read through ext-posi, one test file at a time; nothing presents.
+description: Verify Vulkan rendering, mapped and caller-owned memory, painting threads and native window presentation.
 resource: tests/
-tags: [vulkan, moltenvk, pest]
+tags: [vulkan, pest]
 status: draft
-generated: { by: claude-opus/5.5, at: 2026-12-03T04:58:02Z }
+generated: { by: codex, at: 2026-12-21T21:20:04+00:00 }
 sources:
-  - id: pest
-    resource: tests/Pest.php
-    title: tests/Pest.php
-  - id: card
-    resource: tests/Support/card.php
-    title: tests/Support/card.php
+  - id: test
+    resource: tests/Unit/VulkanPainterTest.php
+    title: VulkanPainterTest
+  - id: fixtures
+    resource: tests/Fixtures/
+    title: scene-check.php, routed-scenes.php, shaders/
+  - id: ci
+    resource: .github/workflows/tests.yml
+    title: tests.yml
 ---
+# Offscreen suite
 
-# Steps
+Load vulkan, glslang, blend2d and posi 0.12.x in the CLI configuration inherited by child processes. Use DejaVu Sans on Linux and the system Helvetica collection on macOS. From the package root make a fresh copy for testing.
 
-* `tests/Pest.php` gives every test a framework core with topside and this package registered, `vulkan` named in `gpu.default`. A machine with no Vulkan device skips the suite.
-* Every test draws on the card and none presents or opens a window. Pixels are read at chosen points: `pixel()` copies one pixel of `read()`'s memory into memory ext-posi holds and reads it there. What a test hands over is written by ext-posi and freed after the test; a test that needs it is skipped, naming it, where it is not loaded.
-* The shaders are GLSL in `tests/Shaders`, each compiled with `glslangValidator -V <file> -o <file>.spv`; the `.spv` is committed beside it. See [Driver](/architecture/driver.md).
-* Workbench, never the repo root: copy the package without `vendor/`, `.git`, lock files and the deprecated folders beside a `git archive` of topside, versioned `0.11.99`, and a link to the framework; add both as path repositories and `composer update`.
-* A change is checked by the one test file it touches: `XDEBUG_MODE=off zhp -d pcov.enabled=0 -d memory_limit=128M vendor/bin/pest tests/Unit/<File>.php`.
-* After: delete the workbench. The repo keeps no `vendor/` and no lock file.
+```bash
+workbench="$(mktemp -d)"
+cp -R composer.json phpunit.xml config src tests "$workbench/"
+cd "$workbench"
+composer update --prefer-stable --no-interaction --no-progress
+php -d memory_limit=128M vendor/bin/pest --ci
+```
+
+The fixtures compile Topside's GLSL 450 reference shaders to SPIR-V with glslang. Blend2D shapes a line and renders the independent reference frame. The masked Vulkan output must agree within one level per channel. POSI copies rows from mapped memory using the reported pitch.
+
+# Device coverage
+
+Set `VULKAN_DEVICE` to a substring of the physical device name. On the fnk Pi run the suite once with `VULKAN_DEVICE=llvmpipe` and once with `VULKAN_DEVICE=V3D`. A failed device startup fails the suite.
+
+| Device capabilities | Tests exercised |
+|---|---|
+| All devices | Render into memory lent by the painter and verify its pixels. |
+| Host image copies | Run shared scenes, text and an instanced custom shader with textures and a capture in caller-owned memory. |
+| Host image copies plus ZTS and parallel | Repeat scenes and text on a painting thread, including compilation there. |
+| No host image copies | Verify refusal of caller-owned memory and the logged explanation. |
+
+# One macOS window
+
+With Angel's approval, run `php -d memory_limit=128M vendor/bin/pest tests/Feature/VulkanOnWindowTest.php` alone in the workbench with MoltenVK, ext-appkit and ext-metal. The native window supplies a Cocoa layer at its measured scale. The test submits two different frames and checks the original sublayer order after release. Discard the workbench after testing.
+
+# CI
+
+Three Ubuntu 24.04 NTS jobs cover PHP 8.4, 8.5 and 8.6. Each extracts the published modules from signed APT packages, checks all four versions before Composer, and requires host image copies on llvmpipe before running Pest. The default suite opens no window.
+
+A push to main reuses the latest default-branch push for the same workflow and exact commit only when it completed successfully. Any uncertainty triggers fresh testing. Pull requests and manual dispatches run all jobs. Superseded runs cancel per event and ref. Tags skip this workflow.

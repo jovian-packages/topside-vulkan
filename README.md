@@ -1,63 +1,90 @@
-# jovian/venusian-vulkan
+# jovian/topside-vulkan
 
-The `vulkan` GPU driver for Venusian topside: one Vulkan device for the process, its textures, buffers, shaders, pipelines and passes, and the surfaces it presents into, through ext-vulkan.
+Render [Venusian Topside](https://github.com/VenusianPHP/topside) command buffers and custom meshes into memory or onto a window. The `vulkan` painter accepts SPIR-V shader sets and can lend the application a mapped buffer for each frame.
 
 ## Requirements
 
-- PHP 8.4 and ext-vulkan ^0.11.0, with a Vulkan loader and driver (MoltenVK on macOS).
-- The test suite also needs ext-posi, and the package does not. ext-posi writes the memory a test hands over as an address and reads the pixels `read()` answers; it is in `require-dev` and `suggest`, never `require`. A test that needs it is skipped where it is not loaded.
+- Linux or macOS with PHP `~8.4.27 || ^8.5.12`, including PHP 8.6.
+- [ext-vulkan](https://github.com/php-io-extensions/vulkan) `^0.12.0` and a Vulkan 1.3 device. Writing into caller-provided memory requires Vulkan 1.4 with host image copy support.
+- On macOS, MoltenVK. Window targets also need [ext-metal](https://github.com/php-io-extensions/metal) and [ext-appkit](https://github.com/php-io-extensions/appkit).
+- Application shader sets in SPIR-V or a compiler registered with Topside that can produce SPIR-V. The reference shaders in the tests are for verification only.
 
 ## Install
 
-```
-composer require jovian/venusian-vulkan
+Match the native extension to the PHP series and thread mode that runs your application. These examples use PHP 8.4 NTS.
+
+| Platform | Command |
+|---|---|
+| Debian or Ubuntu with the [APT repository](https://github.com/php-io-extensions/apt) configured | `sudo apt install php8.4-vulkan` |
+| macOS with [Homebrew](https://github.com/php-io-extensions/homebrew-tap) | `brew install php-io-extensions/tap/php8.4-vulkan` |
+
+Check the loaded module and install the Composer package once the release is available.
+
+```bash
+php --ri vulkan
+composer require jovian/topside-vulkan:^0.12.0
 ```
 
-The provider is discovered through `extra.venusian.providers` and registers the `vulkan` driver with topside's GPU component.
+Venusian discovers [VulkanServiceProvider](src/Providers/VulkanServiceProvider.php) through Composer. Set `DEFAULT_PAINTING_ENGINE=vulkan` and register your shader sets in `painting.shaders` as `whole` or `lazily`. The application selects any source compilers in `painting.compilers` and a text library in `painting.text`.
 
 ## Usage
 
-With `GPU_DRIVER=vulkan`, topside's `Gpu` gives the Vulkan device:
+With Topside's painting service running and your shader set registered, prepare an offscreen painter. This example uses the application's event loop and works on devices with or without host image copies.
 
 ```php
-use Surface\Gpu\Gpu;
-use Surface\Gpu\PassSpec;
-use Surface\Gpu\TextureSpec;
-use Surface\NutsAndBolts\Color;
-use Surface\NutsAndBolts\FormatSpec;
-use Surface\Contracts\Gpu\TextureUse;
-use Surface\Contracts\Gpu\TextureFormat;
+use Surface\Contracts\Drawing\SurfaceGeometry;
+use Surface\Drawing\CommandBuffer;
+use Surface\Painting\Painting;
 
-$device = Gpu::device();
-$texture = $device->texture(new TextureSpec(320, 240, TextureFormat::RGBA8, [TextureUse::TARGET]));
+$painter = Painting::painter('preview');
+if (!$painter?->prepare(new SurfaceGeometry(320, 180))) {
+    throw new RuntimeException('Could not prepare the Vulkan target.');
+}
 
-$commands = $device->commands();
-$commands->render(new PassSpec($texture, clear: new Color(1.0, 0.5, 0.0, 1.0)))->end();
-$commands->submit();
+$frame = new CommandBuffer();
+$frame->paint(0xFF112233);
+$frame->fillRect(40.0, 40.0, 120.0, 80.0, 0xFFFFCC00);
+$frame->finish();
 
-$memory = $device->read($texture, FormatSpec::rgba8Premultiplied());   // a PixelMemory, top row first
+$result = $loop->await($painter->submit($frame));
+if ($result->ok) {
+    $pixels = $painter->memory();
+    // Read the frame using $pixels->pitch before the next submission.
+}
 ```
 
-A shader is handed over as SPIR-V, named `spirv`, with its entry point, bound as SDL's GPU API lays it out:
+For window output, use `prepareOn($surface)` with an attached `ShaderSurface`. The painter presents through the swapchain and returns no pixel memory.
 
-| What a shader binds | Where it is in `spirv` |
-|---|---|
-| vertex texture slot n, with its sampler | set 0, binding n |
-| vertex uniform-block slot n | set 1, binding n |
-| fragment texture slot n, with its sampler | set 2, binding n |
-| fragment uniform-block slot n | set 3, binding n |
-| vertex buffer n | binding n of the vertex input |
+A painter also draws with a shader of the caller's own, through `DrawsMeshes`: `mesh()`, `draw()`, `capture()`, `offscreen()` and `into()`.
 
-`Gpu::target($info)` answers the target for a place lent as the create-info of a surface: on macOS a `VkMetalSurfaceCreateInfoEXT`, known by its layer; on Linux a `VkXlibSurfaceCreateInfoKHR`, known by its display and window, or a `VkWaylandSurfaceCreateInfoKHR`, known by its display and surface. The Linux forms exist in ext-vulkan's Linux build. The driver makes the surface on its own instance. Its images have the size the surface reports, and `present()` copies what fits.
+## Config
 
-## Earlier code
+`config/vulkan.php`, merged under `painting.libraries.vulkan`:
 
-The package's earlier engines, presenters, shaders and tests are kept in `deprecated/`, `deprecated2/` and `deprecated3/`. None is autoloaded or run.
+| Key | Default | Meaning |
+|---|---|---|
+| `language` | `spirv` (`VULKAN_SHADING_LANGUAGE`) | the name the application's shaders and compilers give SPIR-V |
+| `device` | null (`VULKAN_DEVICE`) | a part of the name of the physical device to paint with. A null value takes the first that is not a CPU device, and a CPU device when there is no other |
 
-## Security
+## Behaviour
 
-See [SECURITY.md](SECURITY.md).
+- **Memory.** Prepared with no memory, the painter lends a host-visible buffer it keeps mapped, and each frame is copied into it. Every device does this. Prepared into memory the caller gives, the frame is written to the address by a host image copy, which Vulkan 1.4 devices such as MoltenVK, NVIDIA's and llvmpipe offer. A device without it, such as V3D or RADV on some chips, refuses given memory and logs why.
+- **Targets.** A frame is drawn four samples to a pixel into `B8G8R8A8_UNORM` and the device's stencil format, and resolved at each pass's end. Its bytes are ARGB8888's with no conversion.
+- **Passes.** A pass's draws are kept until it ends, then its vertices and values are written into the frame's data buffer with `vkCmdUpdateBuffer` and the render pass after them. A frame's commands are submitted once, when it is shown or read.
+- **Bindings.** A shader's block is at binding 0 of set 0 and each texture at the binding the draw brings it at, as a combined image sampler.
+- **On a window.** A surface whose API name is null or `vulkan`, with an `X11_WINDOW`, `WAYLAND_SURFACE`, `COCOA_LAYER`, `COCOA_VIEW` or `COCOA_WINDOW` handle. On macOS the surface uses the host's Metal layer or one the painter adds beneath it. The present mode is FIFO. The package adds no frame pacing.
+- **Text.** The painter opens no font. The library `config.painting.text` names sets the text, for example `blend2d`, and its own painter makes each line a mask that is drawn with the `MASK` role's shader. A colour glyph is drawn in the line's colour. Text whose scale or rotation changes every frame is made again every frame.
+- **Threads.** Painters may run on a painting thread. They never run in a worker process.
+- **Blend modes.** NORMAL, SCREEN and ADD use native blend factors. Other modes draw as NORMAL and are logged once.
+- **Refusals.** A draw whose role has no shader draws nothing and is logged once. A source that is not whole words, a device with no stencil format, and a surface the device cannot present to are refused and logged.
 
-## License
+## Testing
 
-MIT. See [LICENSE](LICENSE).
+Load the 0.12 releases of `ext-vulkan`, `ext-glslang`, `ext-blend2d` and `ext-posi`. Linux fixtures use DejaVu Sans. From a disposable checkout run
+
+```bash
+composer install
+php -d memory_limit=128M vendor/bin/pest --ci
+```
+
+The default suite is offscreen. The [testing runbook](.okf/runbooks/testing.md) explains the device-dependent checks, optional painting thread and separate macOS window test. See [SECURITY.md](SECURITY.md) for private reporting and [LICENSE](LICENSE) for the MIT license.

@@ -1,19 +1,21 @@
 {
-    "name": "jovian/venusian-vulkan",
-    "description": "The 'vulkan' GPU driver for Venusian topside: one Vulkan device for the process, its textures, buffers, shaders, pipelines and passes, and the surfaces it presents into, through ext-vulkan.",
+    "name": "jovian/topside-vulkan",
+    "description": "Vulkan painting driver for Venusian Topside (A VenusianPHP Framework)",
+    "version": "0.12.0",
     "type": "library",
     "keywords": [
         "framework",
         "venusian",
         "topside",
-        "gpu",
+        "painting",
+        "shaders",
         "vulkan"
     ],
     "license": "MIT",
-    "homepage": "https://venusian.projectsaturnstudios.com/ecosystem/jovian/venusian-vulkan/0.11.x",
+    "homepage": "https://venusian.projectsaturnstudios.com/ecosystem/jovian/topside-vulkan/0.12.x",
     "support": {
-        "issues": "https://github.com/jovian-packages/venusian-vulkan/issues",
-        "source": "https://github.com/jovian-packages/venusian-vulkan"
+        "issues": "https://github.com/jovian-packages/topside-vulkan/issues",
+        "source": "https://github.com/jovian-packages/topside-vulkan"
     },
     "authors": [
         {
@@ -23,30 +25,33 @@
     ],
     "require": {
         "php": "~8.4.27||^8.5.12",
-        "ext-vulkan": "^0.11.0",
-        "venusian-surface/contracts": "^0.11.0",
-        "venusian-surface/engines": "^0.11.0",
-        "venusian-surface/gpu": "^0.11.0",
-        "venusian-surface/nuts-and-bolts": "^0.11.0",
-        "venusian-voyager/nuts-and-bolts": "^0.11.0"
+        "ext-vulkan": "^0.12.0",
+        "venusian-surface/contracts": "^0.12.0",
+        "venusian-surface/drawing": "^0.12.0",
+        "venusian-surface/painting": "^0.12.0",
+        "venusian-voyager/contracts": "^0.12.0",
+        "venusian-voyager/nuts-and-bolts": "^0.12.0"
     },
     "require-dev": {
-        "ext-posi": "*",
-        "pestphp/pest": "^4",
-        "venusian/framework": "^0.11.2",
-        "venusian/topside": "^0.11.0"
+        "ext-blend2d": "^0.12.0",
+        "ext-glslang": "^0.12.0",
+        "ext-posi": "^0.12.0",
+        "pestphp/pest": "^5",
+        "venusian/framework": "^0.12.0",
+        "venusian/topside": "^0.12.0"
     },
     "suggest": {
-        "ext-posi": "Only for the test suite: it allocates and writes the memory the tests hand over as an address, and reads the pixels read() answers. The package itself does not use it."
+        "ext-metal": "On macOS, to draw on a window: the CAMetalLayer a Vulkan surface is made on.",
+        "ext-appkit": "On macOS, to draw on a window: joining that layer to the host's."
     },
     "autoload": {
         "psr-4": {
-            "Jovian\\Rendering\\Vulkan\\": "src/"
+            "Jovian\\Graphics\\Vulkan\\": "src/"
         }
     },
     "autoload-dev": {
         "psr-4": {
-            "Jovian\\Rendering\\Vulkan\\Tests\\": "tests/"
+            "Jovian\\Graphics\\Vulkan\\Tests\\": "tests/"
         }
     },
     "config": {
@@ -57,11 +62,11 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.11.x-dev"
+            "dev-main": "0.12.x-dev"
         },
         "venusian": {
             "providers": [
-                "Jovian\\Rendering\\Vulkan\\Providers\\VenusianVulkanServiceProvider"
+                "Jovian\\Graphics\\Vulkan\\Providers\\VulkanServiceProvider"
             ]
         }
     },

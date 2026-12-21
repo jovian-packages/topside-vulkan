@@ -1,7 +1,15 @@
-# AGENTS.md
+# Agent guidance — jovian/topside-vulkan
 
-1. Bindings are ext-vulkan's, 1:1. This package holds the driver, never Vulkan calls ext-vulkan does not bind.
-2. The driver answers topside's GPU contracts and decides nothing for an engine: no shader of its own, no draw list.
-3. Tests run on the card and read chosen pixels through ext-posi, the suite's alone. No suite presents or opens a window, and nothing depends on the machine's screens. The suite's shaders are GLSL in `tests/Shaders`, compiled with `glslangValidator -V` into the `.spv` committed beside each.
-4. No window or toolkit code here, and no other library's extension: a place is lent as a surface create-info by a stager's or toolkit's package.
-5. Publish prep is part of done: README examples run, `.okf` validated.
+1. **Read [`.okf/index.md`](.okf/index.md) first.** Open only the concepts the change touches.
+2. **The contract is Topside's** (`Surface\Painting\Shading\ShaderPainter` and its hooks, `Surface\Contracts\Painting\Shading\*`). Ask before assuming a change to it. The design is topside's `designs/painting-vulkan.md`.
+3. **This package ships no shaders.** A painter draws with the shaders of the sets it is handed, as SPIR-V, under the name config gives (`spirv`). It compiles nothing.
+4. **Bytes move by Vulkan's own commands.** `vkCmdUpdateBuffer` in, a mapped buffer or `vkCopyImageToMemory` out. No pixel, vertex or value is copied by PHP, and nothing is ever converted.
+5. **A pass is recorded, then written.** `vkCmdUpdateBuffer` may not be called inside a render pass, so `drawMesh()` adds to a list and `endPass()` writes the bytes, then the render pass. An upload and a new target's first clear run at once in a second command buffer.
+6. **Given memory needs a host image copy.** A device without one refuses a painter prepared into given memory, logged; its painter lends memory. Never work around it.
+7. **A descriptor layout comes from the draw**: binding 0 a dynamic uniform buffer, a combined image sampler at each binding the draw brings a texture at. PHP reads no SPIR-V.
+8. **One device for a bridge**, chosen at `bringOnline()`: `painting.libraries.vulkan.device` by a part of its name, else the first that is not a CPU device. A painter has a command pool of its own. `leavesMainThread()` is true, `leavesProcess()` false.
+9. **Package independence.** Use Surface, Voyager and ext-vulkan. Only macOS windows need ext-appkit and ext-metal. Keep sibling Jovian packages out of Composer, fixtures and CI. Use the native extension stubs and ask Angel before changing extension bindings.
+10. **Tests.** Follow [the runbook](.okf/runbooks/testing.md) in a disposable copy. Exercise devices with and without host image copies. Keep the mapped-memory test unconditional. Preserve shared scenes, text comparison, custom draws and thread routing. Avoid machine-specific assertions and performance thresholds. Run the separate single-window test alone with Angel's go-ahead.
+11. **CI.** Keep three Ubuntu jobs for PHP 8.4, 8.5 and 8.6. Verify Vulkan, glslang, Blend2D and POSI, then confirm llvmpipe supports host image copies. Preserve exact-commit reuse on main, branch-only pushes and cancellation of superseded runs.
+12. **House files.** Keep vendor files, lock files and scratch files out of the checkout. Update the README, relevant knowledge notes and timestamps, log and security model when behaviour changes.
+13. **Version** 0.12.0, Topside's line.

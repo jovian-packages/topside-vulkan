@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Venusian is pre-1.0. No 0.x release receives security fixes or advisories; fixes land in the
+Venusian is pre-1.0. No 0.x release receives security fixes or advisories. Fixes land in the
 next release line. Security support starts with 1.0.
 
 | Version | Security fixes |
@@ -13,15 +13,16 @@ next release line. Security support starts with 1.0.
 
 Please don't open a public issue for a security problem.
 
-Report it privately through GitHub: the **Report a vulnerability** button on this repository's
-**Security** tab. If that isn't available, email **info@projectsaturnstudios.com**.
+Use **Report a vulnerability** on this repository's
+**Security** tab to report it privately. If that isn't available, email **info@projectsaturnstudios.com**.
 
 Include what you found, the affected version, and steps to reproduce. Reports are read and
-weighed for the release line in development; before 1.0 there is no response-time commitment.
+weighed for the release line in development. Before 1.0 there is no response-time commitment.
 
 ## Security model
 
-- A shader's SPIR-V is the caller's, handed to Vulkan as it is; Vulkan's refusal comes back as a `GpuException`.
-- `upload()` and `pixels()` read the caller's memory at the address and length given, trusted as ext-vulkan trusts an address. A length and an offset are multiples of four bytes, and pixels must fit the texture at the place given.
-- `read()` answers memory Vulkan allocates in a host-visible buffer, mapped while the `PixelMemory`'s owner lives.
-- A place is lent as a surface create-info; the driver makes the surface on its own instance and knows it by its layer.
+- **SPIR-V.** Treat shader sets and compiler configuration as trusted application inputs. The painter checks that the byte length is a multiple of four. This check alone cannot establish that a module is valid or safe to run.
+- **Images and frames.** Validate dimensions, pitch and backing allocation before handing over pixel addresses. Keep borrowed memory alive until the target is released. A mapped buffer lent by the painter remains valid until re-preparation or release. Wait for rendering to finish before reading it.
+- **Native handles.** Only use handles owned by the current process. Keep the window, view, layer or surface alive until the painter releases its swapchain. On macOS a painter-created Metal layer is removed at release.
+- **Mesh data.** Topside checks strides and whole records. The application must match vertex layouts, uniform sizes and descriptor bindings to the shader.
+- **Reports.** Include the OS, driver, Vulkan device, PHP and extension versions, painting route and target type. Use a minimal shader and synthetic pixels in place of confidential assets.
