@@ -13,16 +13,14 @@
 # script runs each PHP from its own keg.
 #
 # glslang compiles the suite's shaders, Blend2D shapes its text and POSI holds its pixels. Vulkan is
-# MoltenVK, which the tap's formula brings. The suite draws offscreen; the window test under
+# Lavapipe, Mesa's software device, as in ext-vulkan's own CI: a runner has no reliable Metal device,
+# and PHP crashed in the suite on MoltenVK in a virtual machine. MoltenVK stays what the tap's
+# formula brings and what a user runs. The suite draws offscreen; the window test under
 # tests/Feature is not part of it.
 #
 # The shared scenes need a device with host image copies, and a device without them fails the cell:
 # their tests would skip. A thread-safe PHP also gets ext-parallel, on which the painting-thread test
 # runs. The test for a device without host image copies always skips here.
-#
-# A PHP that crashes prints nothing of its own. Its suite is run once more under lldb, which prints the
-# test it was in and where it crashed, with the graphics device and the Vulkan versions. macOS's own
-# crash reports are not used: it stops writing them for a program that crashes often.
 #
 # Every PHP is run even after one fails, so one run shows all there is to fix.
 #
@@ -52,6 +50,12 @@ rsync -a --exclude .git --exclude vendor --exclude composer.lock "$ROOT/" "$SUIT
 command -v composer > /dev/null || brew install --quiet composer < /dev/null || true
 COMPOSER="$(command -v composer)" || { echo "Composer is not on this runner and Homebrew did not install it" >&2; exit 1; }
 
+# Lavapipe, for the suite only: the loader reads this one driver, and the painter is asked for it by name.
+brew list --versions mesa > /dev/null 2>&1 || brew install --quiet mesa < /dev/null || true
+manifests=("$PREFIX"/opt/mesa/share/vulkan/icd.d/lvp_icd*.json)
+[[ ${#manifests[@]} == 1 && -f "${manifests[0]}" ]] || { echo "Expected one Lavapipe driver manifest in the Mesa keg" >&2; exit 1; }
+export VK_DRIVER_FILES="${manifests[0]}" VULKAN_DEVICE=llvmpipe
+
 printf '| PHP | Version | Suite | Tests | Result |\n|---|---|---|---|---|\n' >> "$SUMMARY"
 
 # module <formula> <extension>: the path of the tap's module, installed first if it is not there.
@@ -62,21 +66,6 @@ module() {
     fi
     [[ -f "$file" ]] || { echo "$1 installed no $2.so at $file" >&2; return 1; }
     echo "$file"
-}
-
-# explain_crash <php>: runs the suite again under lldb and prints where it crashed. It decides nothing:
-# the cell has already failed.
-explain_crash() {
-    local events="$WORK/events.txt"
-    system_profiler SPDisplaysDataType 2> /dev/null | grep -E 'Chipset Model|Metal' || true
-    brew list --versions molten-vk vulkan-loader || true
-    rm -f "$events"
-    on_cell perl -e 'alarm shift; exec @ARGV or die "cannot run $ARGV[0]: $!"' 90 \
-        /usr/bin/lldb --batch -o run -k 'thread backtrace -c 40' -k 'image list libMoltenVK.dylib' -k kill -- \
-        "$1" -d memory_limit=128M vendor/bin/pest --ci --colors=never --log-events-text "$events" \
-        < /dev/null 2>&1 | tail -60 || true
-    echo "The last things the suite did:"
-    tail -4 "$events" || true
 }
 
 # run_cell <series> <nts|zts>
@@ -155,8 +144,6 @@ run_cell() {
     # macOS has no timeout command; perl's alarm ends the PHP it becomes.
     on_cell perl -e 'alarm shift; exec @ARGV or die "cannot run $ARGV[0]: $!"' "$SUITE_LIMIT" \
         "$bin/php" -d memory_limit=128M vendor/bin/pest --ci --colors=never 2>&1 | tee "$log" || result="the suite failed"
-    # Pest prints its count when it ends, whatever failed. No count is a crash or a stopped run.
-    grep -qE '^ *Tests:' "$log" || explain_crash "$bin/php"
     tests="$(sed -nE 's/^ *Tests: *(.*)$/\1/p' "$log" | tail -1)"
 
     printf '| %s %s | %s | %s s | %s | %s |\n' "$series" "$ts" "$version" "$((SECONDS - started))" "${tests:-no count printed}" "$result" >> "$SUMMARY"

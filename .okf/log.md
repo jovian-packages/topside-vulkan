@@ -2,7 +2,7 @@
 
 ## 2026-12-26
 
-* **0.12.1**: CI has three jobs, Sequoia, Noble Arm64 and Noble x86, each with all six PHPs. The extensions come from brew and apt. The suite passed on all six PHPs on a Mac, the thread tests included on ZTS; both Noble jobs passed. On the self-hosted Sequoia runner, a virtual machine, PHP crashed at the start of the suite on all six PHPs. The cause is not known yet, so `cells.sh` now prints where a PHP crashed. [testing](runbooks/testing.md)
+* **0.12.1**: CI has three jobs, Sequoia, Noble Arm64 and Noble x86, each with all six PHPs. The extensions come from brew and apt. The suite passed on all six PHPs on a Mac, the thread tests included on ZTS; both Noble jobs passed. On the self-hosted Sequoia runner, a virtual machine, PHP crashed at the start of the suite on all six PHPs. The Sequoia job now uses Mesa's Lavapipe, as ext-vulkan's own CI does, and the suite passed on it on all six PHPs on a Mac. [testing](runbooks/testing.md)
 
 ## 2026-12-21
 
