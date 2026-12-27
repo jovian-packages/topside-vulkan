@@ -20,6 +20,10 @@
 # their tests would skip. A thread-safe PHP also gets ext-parallel, on which the painting-thread test
 # runs. The test for a device without host image copies always skips here.
 #
+# A PHP that crashes prints nothing of its own. Its suite is run once more under lldb, which prints the
+# test it was in and where it crashed, with the graphics device and the Vulkan versions. macOS's own
+# crash reports are not used: it stops writing them for a program that crashes often.
+#
 # Every PHP is run even after one fails, so one run shows all there is to fix.
 #
 # The suite runs in a copy under the runner's temporary folder, so the checkout keeps no vendor
@@ -58,6 +62,21 @@ module() {
     fi
     [[ -f "$file" ]] || { echo "$1 installed no $2.so at $file" >&2; return 1; }
     echo "$file"
+}
+
+# explain_crash <php>: runs the suite again under lldb and prints where it crashed. It decides nothing:
+# the cell has already failed.
+explain_crash() {
+    local events="$WORK/events.txt"
+    system_profiler SPDisplaysDataType 2> /dev/null | grep -E 'Chipset Model|Metal' || true
+    brew list --versions molten-vk vulkan-loader || true
+    rm -f "$events"
+    on_cell perl -e 'alarm shift; exec @ARGV or die "cannot run $ARGV[0]: $!"' 90 \
+        /usr/bin/lldb --batch -o run -k 'thread backtrace -c 40' -k 'image list libMoltenVK.dylib' -k kill -- \
+        "$1" -d memory_limit=128M vendor/bin/pest --ci --colors=never --log-events-text "$events" \
+        < /dev/null 2>&1 | tail -60 || true
+    echo "The last things the suite did:"
+    tail -4 "$events" || true
 }
 
 # run_cell <series> <nts|zts>
@@ -136,6 +155,8 @@ run_cell() {
     # macOS has no timeout command; perl's alarm ends the PHP it becomes.
     on_cell perl -e 'alarm shift; exec @ARGV or die "cannot run $ARGV[0]: $!"' "$SUITE_LIMIT" \
         "$bin/php" -d memory_limit=128M vendor/bin/pest --ci --colors=never 2>&1 | tee "$log" || result="the suite failed"
+    # Pest prints its count when it ends, whatever failed. No count is a crash or a stopped run.
+    grep -qE '^ *Tests:' "$log" || explain_crash "$bin/php"
     tests="$(sed -nE 's/^ *Tests: *(.*)$/\1/p' "$log" | tail -1)"
 
     printf '| %s %s | %s | %s s | %s | %s |\n' "$series" "$ts" "$version" "$((SECONDS - started))" "${tests:-no count printed}" "$result" >> "$SUMMARY"
