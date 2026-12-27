@@ -48,6 +48,6 @@ With Angel's approval, run `php -d memory_limit=128M vendor/bin/pest tests/Featu
 
 # CI
 
-Three Ubuntu 24.04 NTS jobs cover PHP 8.4, 8.5 and 8.6. Each extracts the published modules from signed APT packages, checks all four versions before Composer, and requires host image copies on llvmpipe before running Pest. The default suite opens no window.
+[tests.yml](../../.github/workflows/tests.yml) runs three jobs: Sequoia, Noble Arm64 and Noble x86. Each runs PHP 8.4, 8.5 and 8.6, NTS and ZTS, through `.github/scripts/cells.sh` on macOS and `.github/scripts/linux-cells.sh` in an `ubuntu:noble` container. Sequoia runs on the runner the variable `RUNNER_MACOS_15` names. Pull requests, and every run while the variable is unset, use GitHub's own. The extensions come from php-io-extensions/tap on macOS and from the php-io-extensions apt repository on Noble. Vulkan is MoltenVK on macOS and llvmpipe on Noble. A device without host image copies fails the job, as the shared scenes would skip. ZTS PHPs load parallel, so the painting-thread test runs there. The default suite opens no window. Every PHP runs even after one fails.
 
-A push to main reuses the latest default-branch push for the same workflow and exact commit only when it completed successfully. Any uncertainty triggers fresh testing. Pull requests and manual dispatches run all jobs. Superseded runs cancel per event and ref. Tags skip this workflow.
+A push to main reuses the latest default-branch push result only when that run succeeded at the exact commit. Pull requests and manual dispatches always run fresh tests. Superseded runs are cancelled by event and ref. Tags do not trigger this workflow.

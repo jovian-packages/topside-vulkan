@@ -1,5 +1,9 @@
 # Log
 
+## 2026-12-26
+
+* **0.12.1**: CI has three jobs, Sequoia, Noble Arm64 and Noble x86, each with all six PHPs. The extensions come from brew and apt. The suite passed on all six PHPs on a Mac, the thread tests included on ZTS; the Noble jobs have not run yet. [testing](runbooks/testing.md)
+
 ## 2026-12-21
 
 * **Native fixtures** use glslang, Blend2D and POSI directly. The separate window test uses AppKit and Metal. The fnk Pi passed the llvmpipe and V3D paths on PHP 8.4, 8.5 and 8.6 NTS and on 8.6 ZTS. MoltenVK passed the offscreen suite on PHP 8.4 NTS. The three Ubuntu jobs require host image copy support on llvmpipe. See [testing](runbooks/testing.md).
