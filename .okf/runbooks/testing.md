@@ -37,8 +37,9 @@ Set `VULKAN_DEVICE` to a substring of the physical device name. On the fnk Pi ru
 
 | Device capabilities | Tests exercised |
 |---|---|
-| All devices | Render into memory lent by the painter and verify its pixels. |
-| Host image copies | Run shared scenes, text and an instanced custom shader with textures and a capture in caller-owned memory. |
+| All devices | Render into memory lent by the painter and verify its pixels. Depth tested and written, culling by facing, indexed draws, a mesh and index data from memory and written over, a texture read hard-edged and smooth, and targets of a caller's own shape, all in lent memory. |
+| All devices plus ZTS and parallel | Shaders taken by promise, a package's drawer drawing a mesh, and a drawer's own target shown at twice its size, on a painting thread, in lent memory. |
+| Host image copies | Run shared scenes, with and without depth asked for, text and an instanced custom shader with textures and a capture in caller-owned memory. |
 | Host image copies plus ZTS and parallel | Repeat scenes and text on a painting thread, including compilation there. |
 | No host image copies | Verify refusal of caller-owned memory and the logged explanation. |
 

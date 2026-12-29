@@ -55,7 +55,7 @@ if ($result->ok) {
 
 For window output, use `prepareOn($surface)` with an attached `ShaderSurface`. The painter presents through the swapchain and returns no pixel memory.
 
-A painter also draws with a shader of the caller's own, through `DrawsMeshes`: `mesh()`, `draw()`, `capture()`, `offscreen()` and `into()`.
+A painter also draws with a shader of the caller's own, through `DrawsMeshes`: `mesh()`, `indices()`, `update()`, `draw()`, `capture()`, `offscreen()`, `target()` and `into()`. A target is of the caller's own shape: its size, as many colours as the device writes in a pass, in `BGRA_8`, `RGBA_16_FLOAT` or `R_8`, depth of its own that a later draw may read, and 1 or 4 samples. A draw may test and write depth, cull by facing and draw through indices; mesh and index data may come from memory by address, of 4 bytes or more. Depth needs `PAINTING_DEPTH=true`. On a painting thread these calls are made by a drawer the application names in `config.painting.drawers`, which a recording reaches with `drawWith()`.
 
 ## Config
 

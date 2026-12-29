@@ -31,11 +31,14 @@ use VkPipelineDepthStencilStateCreateInfo;
 use VkPipelineInputAssemblyStateCreateInfo;
 use VkPipelineRasterizationStateCreateInfo;
 use Surface\Painting\Shading\ShaderDraw;
+use Surface\Contracts\Painting\Shading\Winding;
+use Surface\Contracts\Painting\Shading\CullMode;
 use Surface\Contracts\Painting\Shading\VertexStep;
 use Surface\Contracts\Painting\Shading\BlendFactor;
 use Surface\Contracts\Painting\Shading\StencilMode;
 use Surface\Contracts\Painting\Shading\VertexFormat;
 use Surface\Contracts\Painting\Shading\VertexLayout;
+use Surface\Contracts\Painting\Shading\DepthCompare;
 
 /**
  * One painter's pipelines, descriptor layouts and descriptor sets.
@@ -143,10 +146,11 @@ final class VulkanPipelines
         $writes = [$write];
 
         foreach ($textures as $binding => [$native, $filter, $spread]) {
-            $view = match (true) {
-                $native instanceof VulkanTarget => $native->resolved_view,
-                $native instanceof VulkanTexture => $native->view,
-                default => null,
+            [$view, $read_in] = match (true) {
+                $native instanceof VulkanTarget => [$native->resolved_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL],
+                $native instanceof VulkanTexture => [$native->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL],
+                $native instanceof VulkanRead => [$native->view, $native->layout],
+                default => [null, 0],
             };
             $sampler = $this->api->sampler($filter, $spread);
 
@@ -157,7 +161,7 @@ final class VulkanPipelines
             $image = new VkDescriptorImageInfo();
             $image->sampler = $sampler;
             $image->imageView = $view;
-            $image->imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            $image->imageLayout = $read_in;
             $write = new VkWriteDescriptorSet();
             $write->dstSet = $set;
             $write->dstBinding = $binding;
@@ -196,12 +200,14 @@ final class VulkanPipelines
     }
 
     /**
-     * The pipeline for a draw's program, vertex layout, blending, stencil test and topology, made
-     * once for each distinct set of them; null when Vulkan made none, with $result its answer.
+     * The pipeline for a draw's program, vertex layout, blending, stencil test, depth test, facing and
+     * topology, and for the formats and samples of the target it draws into, made once for each
+     * distinct set of them; null when Vulkan made none, with $result its answer.
      *
      * @param list<int> $bindings sorted
+     * @param VulkanShapedTarget|null $shaped the target of a caller's shape the draw goes into; null for the frame and every target made like it
      */
-    public function pipeline(ShaderDraw $draw, array $bindings, VkPipelineLayout $layout, ?int &$result = null): ?VkPipeline
+    public function pipeline(ShaderDraw $draw, array $bindings, VkPipelineLayout $layout, ?int &$result = null, ?VulkanShapedTarget $shaped = null): ?VkPipeline
     {
         /** @var VulkanProgram $program */
         $program = $draw->program;
@@ -215,8 +221,13 @@ final class VulkanPipelines
             $draw->alpha_target->value,
             $draw->writes_color ? 'writes' : 'masks',
             $draw->stencil->value,
+            $draw->depth->value,
+            $draw->writes_depth ? 'depth' : 'keeps',
+            $draw->cull->value,
+            ($draw->cull === CullMode::NONE) ? 'either' : $draw->front->value,
             $draw->strip ? 'strip' : 'list',
             implode(',', $bindings),
+            $shaped?->signature() ?? 'frame',
         ]);
 
         if (!array_key_exists($key, $this->pipelines)) {
@@ -234,18 +245,27 @@ final class VulkanPipelines
             $info->pViewportState->scissorCount = 1;
             $info->pRasterizationState = new VkPipelineRasterizationStateCreateInfo();
             $info->pRasterizationState->polygonMode = VK_POLYGON_MODE_FILL;
-            $info->pRasterizationState->cullMode = VK_CULL_MODE_NONE;
-            $info->pRasterizationState->frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            $info->pRasterizationState->cullMode = match ($draw->cull) {
+                CullMode::NONE => VK_CULL_MODE_NONE,
+                CullMode::BACK => VK_CULL_MODE_BACK_BIT,
+                CullMode::FRONT => VK_CULL_MODE_FRONT_BIT,
+            };
+            // Vulkan reads a triangle's winding in the framebuffer, as the picture is shown, so a draw's
+            // winding is Vulkan's own. A draw that culls nothing keeps the winding every draw had before
+            // a draw could say, which the stencil's two faces go by.
+            $info->pRasterizationState->frontFace = (($draw->cull !== CullMode::NONE) && ($draw->front === Winding::CLOCKWISE))
+                ? VK_FRONT_FACE_CLOCKWISE
+                : VK_FRONT_FACE_COUNTER_CLOCKWISE;
             $info->pRasterizationState->lineWidth = 1.0;
             $info->pMultisampleState = new VkPipelineMultisampleStateCreateInfo();
-            $info->pMultisampleState->rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
-            $info->pDepthStencilState = self::stencil($draw->stencil);
-            $info->pColorBlendState = self::blend($draw);
+            $info->pMultisampleState->rasterizationSamples = $shaped?->samples ?? VK_SAMPLE_COUNT_4_BIT;
+            $info->pDepthStencilState = self::stencil($draw->stencil, $draw->depth, $draw->writes_depth);
+            $info->pColorBlendState = self::blend($draw, is_null($shaped) ? 1 : count($shaped->formats));
             $info->pDynamicState = new VkPipelineDynamicStateCreateInfo();
             $info->pDynamicState->dynamicStateCount = 2;
             $info->pDynamicState->pDynamicStates = [VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR];
             $info->layout = $layout;
-            $info->renderPass = $this->api->renderPass(false);
+            $info->renderPass = $shaped?->loading ?? $this->api->renderPass(false);
             $result = vkCreateGraphicsPipelines($this->api->device(), 0, 1, [$info], 0, $pipelines);
             $this->pipelines[$key] = ($result === VK_SUCCESS) ? $pipelines[0] : false;
         }
@@ -389,9 +409,25 @@ final class VulkanPipelines
         return $results;
     }
 
-    private static function stencil(StencilMode $mode): VkPipelineDepthStencilStateCreateInfo
+    /**
+     * Vulkan writes depth only while its test is on, so a draw that writes it and passes always has
+     * the test on with a compare that always passes.
+     */
+    private static function stencil(StencilMode $mode, DepthCompare $depth, bool $writes_depth): VkPipelineDepthStencilStateCreateInfo
     {
         $results = new VkPipelineDepthStencilStateCreateInfo();
+        $results->depthTestEnable = $writes_depth || ($depth !== DepthCompare::ALWAYS);
+        $results->depthWriteEnable = $writes_depth;
+        $results->depthCompareOp = match ($depth) {
+            DepthCompare::ALWAYS => VK_COMPARE_OP_ALWAYS,
+            DepthCompare::NEVER => VK_COMPARE_OP_NEVER,
+            DepthCompare::LESS => VK_COMPARE_OP_LESS,
+            DepthCompare::LESS_OR_EQUAL => VK_COMPARE_OP_LESS_OR_EQUAL,
+            DepthCompare::EQUAL => VK_COMPARE_OP_EQUAL,
+            DepthCompare::NOT_EQUAL => VK_COMPARE_OP_NOT_EQUAL,
+            DepthCompare::GREATER_OR_EQUAL => VK_COMPARE_OP_GREATER_OR_EQUAL,
+            DepthCompare::GREATER => VK_COMPARE_OP_GREATER,
+        };
         $results->stencilTestEnable = $mode !== StencilMode::NONE;
         [$compare, $front, $back] = match ($mode) {
             StencilMode::NONE => [VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP],
@@ -413,7 +449,10 @@ final class VulkanPipelines
         return $results;
     }
 
-    private static function blend(ShaderDraw $draw): VkPipelineColorBlendStateCreateInfo
+    /**
+     * A draw's blend applies to every colour it writes.
+     */
+    private static function blend(ShaderDraw $draw, int $colours): VkPipelineColorBlendStateCreateInfo
     {
         $attachment = new VkPipelineColorBlendAttachmentState();
         $attachment->blendEnable = true;
@@ -427,8 +466,8 @@ final class VulkanPipelines
             ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT
             : 0;
         $results = new VkPipelineColorBlendStateCreateInfo();
-        $results->attachmentCount = 1;
-        $results->pAttachments = [$attachment];
+        $results->attachmentCount = $colours;
+        $results->pAttachments = array_fill(0, $colours, $attachment);
 
         return $results;
     }

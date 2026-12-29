@@ -66,11 +66,21 @@ class VulkanPaintingAPI extends PaintingAPI
     private int $stencil_format = 0;
     private int $uniform_alignment = 16;
 
+    /** Whether the application asked for depth: every target's stencil image then carries depth too. */
+    private bool $depth = false;
+
     /** @var array<int, int> each memory type's property flags */
     private array $memory_types = [];
 
     private ?VkRenderPass $loading = null;
     private ?VkRenderPass $clearing = null;
+
+    /** @var array<string, array{0: VkRenderPass, 1: VkRenderPass}|false> the loading and the clearing pass for a target of a caller's shape, by shapeKey() */
+    private array $shape_passes = [];
+
+    /** The largest side of an image and a framebuffer, and the most colours one pass writes, as the device reports them. */
+    private int $max_side = 0;
+    private int $max_colors = 0;
 
     /** @var array<string, VkSampler> by filter and spread */
     private array $samplers = [];
@@ -82,14 +92,17 @@ class VulkanPaintingAPI extends PaintingAPI
 
     /**
      * Makes the instance, chooses the physical device and makes the device and its render passes;
-     * null when it did, or why not. $named is a part of the name of the device to paint with.
+     * null when it did, or why not. $named is a part of the name of the device to paint with. With
+     * $depth, the image every target tests its stencil in carries depth as well, kept between passes
+     * and cleared to the far value wherever colour is cleared.
      */
-    public function open(?string $named): ?string
+    public function open(?string $named, bool $depth = false): ?string
     {
         if (!is_null($this->device)) {
             return null;
         }
 
+        $this->depth = $depth;
         $refusal = $this->makeInstance() ?? $this->choose($named) ?? $this->makeDevice() ?? $this->makeRenderPasses();
 
         if (!is_null($refusal)) {
@@ -110,6 +123,11 @@ class VulkanPaintingAPI extends PaintingAPI
 
             vkDestroyRenderPass($this->device, $this->loading, 0);
             vkDestroyRenderPass($this->device, $this->clearing, 0);
+
+            foreach (array_filter($this->shape_passes) as [$loading, $clearing]) {
+                vkDestroyRenderPass($this->device, $loading, 0);
+                vkDestroyRenderPass($this->device, $clearing, 0);
+            }
             vkDestroyDevice($this->device, 0);
         }
 
@@ -118,6 +136,7 @@ class VulkanPaintingAPI extends PaintingAPI
         }
 
         $this->samplers = [];
+        $this->shape_passes = [];
         $this->loading = null;
         $this->clearing = null;
         $this->queue = null;
@@ -125,6 +144,7 @@ class VulkanPaintingAPI extends PaintingAPI
         $this->physical = null;
         $this->instance = null;
         $this->host_copy = false;
+        $this->depth = false;
     }
 
     public function instance(): ?VkInstance
@@ -165,6 +185,198 @@ class VulkanPaintingAPI extends PaintingAPI
     public function stencilFormat(): int
     {
         return $this->stencil_format;
+    }
+
+    /**
+     * The largest side of a target and the most colours one pass writes, as the device reports them.
+     *
+     * @return array{side: int, colors: int}
+     */
+    public function targetLimits(): array
+    {
+        return ['side' => $this->max_side, 'colors' => $this->max_colors];
+    }
+
+    /**
+     * Whether the device offers every one of the features for images of the format.
+     */
+    public function formatOffers(int $format, int $features): bool
+    {
+        if (is_null($this->physical)) {
+            return false;
+        }
+
+        vkGetPhysicalDeviceFormatProperties($this->physical, $format, $described);
+
+        return ($described->optimalTilingFeatures & $features) === $features;
+    }
+
+    /**
+     * A format that holds depth and stencil which the device renders to and, with $read, a shader
+     * samples; null when it has none.
+     */
+    public function depthFormat(bool $read): ?int
+    {
+        $features = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | ($read ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT : 0);
+
+        foreach ([VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT] as $format) {
+            if ($this->formatOffers($format, $features)) {
+                return $format;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * A second view of an image, over the aspects named; null when Vulkan made none.
+     */
+    public function view(VkImage $image, int $format, int $aspects): ?VkImageView
+    {
+        $described = new VkImageViewCreateInfo();
+        $described->image = $image;
+        $described->viewType = VK_IMAGE_VIEW_TYPE_2D;
+        $described->format = $format;
+        $described->subresourceRange->aspectMask = $aspects;
+        $described->subresourceRange->levelCount = 1;
+        $described->subresourceRange->layerCount = 1;
+
+        return (vkCreateImageView($this->device, $described, 0, $view) === VK_SUCCESS) ? $view : null;
+    }
+
+    /**
+     * What tells one shape's render passes and pipelines from another's.
+     *
+     * @param list<int> $formats
+     */
+    public static function shapeKey(array $formats, int $depth_format, bool $depth, bool $reads_depth, int $samples): string
+    {
+        return implode(',', $formats)."/{$depth_format}/".($depth ? 'depth' : 'flat').'/'.($reads_depth ? 'read' : 'kept')."/{$samples}";
+    }
+
+    /**
+     * The two render passes for a target of a caller's shape, one loading what it holds and one
+     * clearing it from any layout, made once for each distinct shape; null when Vulkan made none.
+     *
+     * Attachments: each colour, then the depth and stencil image, then, with four samples, the image
+     * each colour resolves into. Between passes an image a draw reads is in the layout it is read in.
+     *
+     * @param list<int> $formats
+     * @return array{0: VkRenderPass, 1: VkRenderPass}|null
+     */
+    public function shapePasses(array $formats, int $depth_format, bool $depth, bool $reads_depth, int $samples): ?array
+    {
+        $key = self::shapeKey($formats, $depth_format, $depth, $reads_depth, $samples);
+
+        if (array_key_exists($key, $this->shape_passes)) {
+            return $this->shape_passes[$key] ?: null;
+        }
+
+        $this->shape_passes[$key] = false;
+        $count = count($formats);
+        $resolves = $samples > 1;
+        $colour_rest = $resolves ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        $depth_rest = $reads_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        $made = [];
+
+        foreach ([false, true] as $clears) {
+            $attachments = [];
+
+            foreach ($formats as $format) {
+                $colour = new VkAttachmentDescription();
+                $colour->format = $format;
+                $colour->samples = $samples;
+                $colour->loadOp = $clears ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                $colour->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                $colour->stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                $colour->stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                $colour->initialLayout = $clears ? VK_IMAGE_LAYOUT_UNDEFINED : $colour_rest;
+                $colour->finalLayout = $colour_rest;
+                $attachments[] = $colour;
+            }
+
+            $stencil = new VkAttachmentDescription();
+            $stencil->format = $depth_format;
+            $stencil->samples = $samples;
+            $stencil->loadOp = $depth ? ($clears ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD) : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            $stencil->storeOp = $depth ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            $stencil->stencilLoadOp = $clears ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            $stencil->stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+            $stencil->initialLayout = $clears ? VK_IMAGE_LAYOUT_UNDEFINED : $depth_rest;
+            $stencil->finalLayout = $depth_rest;
+            $attachments[] = $stencil;
+
+            if ($resolves) {
+                foreach ($formats as $format) {
+                    $resolved = new VkAttachmentDescription();
+                    $resolved->format = $format;
+                    $resolved->samples = VK_SAMPLE_COUNT_1_BIT;
+                    $resolved->loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                    $resolved->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    $resolved->stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                    $resolved->stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    $resolved->initialLayout = $clears ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    $resolved->finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    $attachments[] = $resolved;
+                }
+            }
+
+            $subpass = new VkSubpassDescription();
+            $subpass->pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            $subpass->colorAttachmentCount = $count;
+            $subpass->pColorAttachments = array_map(fn (int $index) => self::reference($index, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), range(0, $count - 1));
+
+            if ($resolves) {
+                $subpass->pResolveAttachments = array_map(fn (int $index) => self::reference($count + 1 + $index, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), range(0, $count - 1));
+            }
+
+            $subpass->pDepthStencilAttachment = self::reference($count, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+            // What was sampled or copied before the pass, and what samples its colours and its depth after it.
+            $before = new VkSubpassDependency();
+            $before->srcSubpass = VK_SUBPASS_EXTERNAL;
+            $before->dstSubpass = 0;
+            $before->srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            $before->dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+            $before->srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            $before->dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            $after = new VkSubpassDependency();
+            $after->srcSubpass = 0;
+            $after->dstSubpass = VK_SUBPASS_EXTERNAL;
+            $after->srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            $after->dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            $after->srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            $after->dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+
+            $info = new VkRenderPassCreateInfo();
+            $info->attachmentCount = count($attachments);
+            $info->pAttachments = $attachments;
+            $info->subpassCount = 1;
+            $info->pSubpasses = [$subpass];
+            $info->dependencyCount = 2;
+            $info->pDependencies = [$before, $after];
+
+            if (vkCreateRenderPass($this->device, $info, 0, $pass) !== VK_SUCCESS) {
+                foreach ($made as $kept) {
+                    vkDestroyRenderPass($this->device, $kept, 0);
+                }
+
+                return null;
+            }
+
+            $made[] = $pass;
+        }
+
+        return $this->shape_passes[$key] = $made;
+    }
+
+    /**
+     * Whether the device was opened with depth: its targets carry it, and a draw may test and write it.
+     */
+    public function hasDepth(): bool
+    {
+        return $this->depth;
     }
 
     /**
@@ -385,6 +597,22 @@ class VulkanPaintingAPI extends PaintingAPI
     }
 
     /**
+     * A buffer that draws have read, made ready for vkCmdUpdateBuffer or a copy to write it again.
+     */
+    public function rewritten(VkBuffer $buffer, int $read_as): VkBufferMemoryBarrier
+    {
+        $results = new VkBufferMemoryBarrier();
+        $results->srcAccessMask = $read_as;
+        $results->dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        $results->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        $results->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        $results->buffer = $buffer;
+        $results->size = VK_WHOLE_SIZE;
+
+        return $results;
+    }
+
+    /**
      * Writes bytes into a buffer in the pieces one vkCmdUpdateBuffer may carry. $data is a string, or
      * an address the device reads $length bytes from as each command is recorded. $length is a
      * multiple of 4, as the command rules.
@@ -435,8 +663,10 @@ class VulkanPaintingAPI extends PaintingAPI
         $transparent = new VkClearValue();
         $transparent->color = new VkClearColorValue();
         $transparent->color->float32 = [0.0, 0.0, 0.0, 0.0];
+        // Stencil to zero, and depth to the far value.
         $zero = new VkClearValue();
         $zero->depthStencil = new VkClearDepthStencilValue();
+        $zero->depthStencil->depth = 1.0;
 
         $results = new VkRenderPassBeginInfo();
         $results->renderPass = $this->renderPass($clears);
@@ -541,6 +771,8 @@ class VulkanPaintingAPI extends PaintingAPI
         [$this->physical, $this->family, $properties] = $first;
         $this->device_name = $properties->deviceName;
         $this->uniform_alignment = max(4, $properties->limits->minUniformBufferOffsetAlignment);
+        $this->max_side = min($properties->limits->maxImageDimension2D, $properties->limits->maxFramebufferWidth, $properties->limits->maxFramebufferHeight);
+        $this->max_colors = $properties->limits->maxColorAttachments;
         $offered = new VkPhysicalDeviceHostImageCopyFeatures();
         $features = new VkPhysicalDeviceFeatures2();
         $features->pNext = $offered;
@@ -550,7 +782,12 @@ class VulkanPaintingAPI extends PaintingAPI
         $this->memory_types = array_map(fn ($type): int => $type->propertyFlags, $memory->memoryTypes);
         $this->stencil_format = 0;
 
-        foreach ([VK_FORMAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT] as $format) {
+        // With depth, a format that holds both: Vulkan rules that a device renders to one of these two.
+        $formats = $this->depth
+            ? [VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT]
+            : [VK_FORMAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT];
+
+        foreach ($formats as $format) {
             vkGetPhysicalDeviceFormatProperties($this->physical, $format, $described);
 
             if (($described->optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) !== 0) {
@@ -559,7 +796,9 @@ class VulkanPaintingAPI extends PaintingAPI
             }
         }
 
-        return ($this->stencil_format === 0) ? "Vulkan device [{$this->device_name}] renders to no stencil format" : null;
+        $wanted = $this->depth ? 'format with depth and stencil' : 'stencil format';
+
+        return ($this->stencil_format === 0) ? "Vulkan device [{$this->device_name}] renders to no {$wanted}" : null;
     }
 
     private function makeDevice(): ?string
@@ -620,8 +859,9 @@ class VulkanPaintingAPI extends PaintingAPI
             $stencil = new VkAttachmentDescription();
             $stencil->format = $this->stencil_format;
             $stencil->samples = VK_SAMPLE_COUNT_4_BIT;
-            $stencil->loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            $stencil->storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            // Depth, when it was asked for, is kept between passes as the stencil is.
+            $stencil->loadOp = $this->depth ? ($clears ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD) : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            $stencil->storeOp = $this->depth ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             $stencil->stencilLoadOp = $clears ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             $stencil->stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
             $stencil->initialLayout = $clears ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;

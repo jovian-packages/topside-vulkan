@@ -24,7 +24,7 @@ class VulkanPaintingBridge extends PaintingLibraryConnectionBridge
         }
 
         $named = $this->app['config']['painting.libraries.vulkan.device'] ?? null;
-        $refusal = $api->open(is_string($named) ? $named : null);
+        $refusal = $api->open(is_string($named) ? $named : null, $this->asksForDepth());
 
         if (!is_null($refusal)) {
             $this->logFailure("Vulkan painting library is not available: {$refusal}.");

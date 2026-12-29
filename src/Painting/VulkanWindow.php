@@ -43,6 +43,9 @@ final class VulkanWindow
     private int $width = 0;
     private int $height = 0;
 
+    /** The present mode the swapchain is made with. FIFO is the one every surface has. */
+    private int $mode = VK_PRESENT_MODE_FIFO_KHR;
+
     /** The Metal layer this added beneath the host's, taken out at release. */
     private ?CALayer $joined = null;
 
@@ -93,6 +96,55 @@ final class VulkanWindow
     }
 
     /**
+     * The present mode the swapchain is made with.
+     */
+    public function presentMode(): int
+    {
+        return $this->mode;
+    }
+
+    /**
+     * The present modes the surface lists.
+     *
+     * @return list<int>
+     */
+    public function presentModes(): array
+    {
+        $physical = $this->api->physical();
+        vkGetPhysicalDeviceSurfacePresentModesKHR($physical, $this->surface, $count, null);
+        vkGetPhysicalDeviceSurfacePresentModesKHR($physical, $this->surface, $count, $modes);
+
+        return array_values($modes ?? []);
+    }
+
+    /**
+     * Makes the swapchain again with another present mode, at the size it has; null when it did, or
+     * why not. A mode the surface does not list, and a swapchain Vulkan would not make with it, leave
+     * the window presenting as it did.
+     */
+    public function presentAs(int $mode): ?string
+    {
+        if ($mode === $this->mode) {
+            return null;
+        }
+
+        if (!in_array($mode, $this->presentModes(), true)) {
+            return "the window's Vulkan surface does not list present mode {$mode}";
+        }
+
+        $was = $this->mode;
+        $this->mode = $mode;
+        $refusal = $this->rebuild($this->width, $this->height);
+
+        if (!is_null($refusal)) {
+            $this->mode = $was;
+            $this->rebuild($this->width, $this->height);
+        }
+
+        return $refusal;
+    }
+
+    /**
      * Makes the swapchain at the surface's size, after the device is idle; null when it did, or why
      * not. $width and $height are used where the surface has no size of its own.
      */
@@ -101,7 +153,13 @@ final class VulkanWindow
         $device = $this->api->device();
         $physical = $this->api->physical();
         vkDeviceWaitIdle($device);
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR($physical, $this->surface, $capabilities);
+        $answered = vkGetPhysicalDeviceSurfaceCapabilitiesKHR($physical, $this->surface, $capabilities);
+
+        // A window that was destroyed under the painter has a surface Vulkan answers nothing for.
+        if (($answered !== VK_SUCCESS) || is_null($capabilities)) {
+            return "Vulkan gave no capabilities for the window's surface, VkResult {$answered}: the window may be gone";
+        }
+
         vkGetPhysicalDeviceSurfaceFormatsKHR($physical, $this->surface, $count, null);
         vkGetPhysicalDeviceSurfaceFormatsKHR($physical, $this->surface, $count, $formats);
         $format = null;
@@ -152,8 +210,8 @@ final class VulkanWindow
             ($alpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) !== 0 => VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
             default => VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
         };
-        // FIFO is the one present mode every surface has. Nothing is paced by the package.
-        $info->presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        // FIFO, the one present mode every surface has, until the painter is asked for another.
+        $info->presentMode = $this->mode;
         $info->clipped = true;
         $info->oldSwapchain = $this->swapchain;
         $made = vkCreateSwapchainKHR($device, $info, 0, $swapchain);

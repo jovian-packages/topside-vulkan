@@ -3,17 +3,27 @@
 use Surface\Painting\Testing\SceneLog;
 use Surface\Painting\Testing\RoleShaders;
 use Surface\Painting\Testing\MemoryImage;
+use Surface\Contracts\Drawing\MemorySpan;
 use Surface\Contracts\Drawing\PixelFormat;
 use Surface\Contracts\Drawing\PixelMemory;
 use Surface\Painting\Testing\WatchedScript;
 use Surface\Contracts\Drawing\SurfaceGeometry;
+use Surface\Contracts\Drawing\Commands\ImageFilter;
 use Surface\Contracts\Painting\Shading\Shader;
+use Surface\Contracts\Painting\Shading\Winding;
+use Surface\Contracts\Painting\Shading\CullMode;
+use Surface\Contracts\Painting\Shading\DrawState;
 use Surface\Contracts\Painting\Shading\ShaderSet;
 use Surface\Contracts\Painting\Shading\VertexStep;
 use Surface\Contracts\Painting\Shading\ShaderStage;
 use Surface\Contracts\Painting\Shading\ShaderSource;
 use Surface\Contracts\Painting\Shading\VertexFormat;
 use Surface\Contracts\Painting\Shading\VertexLayout;
+use Surface\Contracts\Painting\Shading\IndexFormat;
+use Surface\Contracts\Painting\Shading\DepthCompare;
+use Surface\Contracts\Painting\Shading\TargetShape;
+use Surface\Contracts\Painting\Shading\TextureFormat;
+use Surface\Contracts\Painting\Shading\TextureBinding;
 use Surface\Contracts\Painting\Shading\VertexAttribute;
 use Surface\Painting\Shading\ShaderCompiling;
 use Jovian\Graphics\Vulkan\Painting\VulkanPaintingBridge;
@@ -178,3 +188,452 @@ it('refuses, and logs why, to prepare into given memory on a device with no host
         expect($bridge->takeOffline())->toBeTrue();
     }
 })->skip(fn () => vulkanCopiesToHost(), 'This device has a host image copy, so it paints into given memory.');
+
+it('paints every shared scene offscreen when the application asks for depth', function () {
+    $check = vulkanSceneCheck();
+    $app = makeVulkanApp($check->log());
+    $app['config']['painting.depth'] = true;
+    $bridge = new VulkanPaintingBridge($app);
+    expect($bridge->bringOnline())->toBeTrue();
+
+    try {
+        expect($check->painters($bridge))->toBe([]);
+    } finally {
+        expect($bridge->takeOffline())->toBeTrue();
+    }
+})->skip(fn () => !vulkanCopiesToHost(), 'The scene check gives its painters memory, and this device has no host image copy.');
+
+it('tests and writes depth, culls by facing, draws through indices, and takes a mesh from memory and writes over it, on every device', function () {
+    $log = new SceneLog();
+    $app = makeVulkanApp($log);
+    $app['config']['painting.depth'] = true;
+    $bridge = new VulkanPaintingBridge($app);
+    expect($bridge->bringOnline())->toBeTrue(implode(' ', $log->warnings()));
+
+    $shaders = dirname(__DIR__).'/Fixtures/shaders';
+    $solids = new ShaderSet('solids', new Shader('solid-mesh', null, [
+        new ShaderSource('glsl', ShaderStage::VERTEX, file_get_contents("{$shaders}/solid-mesh.vert")),
+        new ShaderSource('glsl', ShaderStage::FRAGMENT, file_get_contents("{$shaders}/solid-mesh.frag")),
+    ]));
+    $bytes = posi_mem_alloc(64);
+    $painter = $bridge->painter('depth');
+
+    try {
+        // The painter lends its memory, which every device paints into.
+        expect($painter->load(RoleShaders::set('glsl')))->toBeTrue()
+            ->and($painter->load($solids))->toBeTrue()
+            ->and($painter->prepare(new SurfaceGeometry(64, 64)))->toBeTrue();
+
+        // A vertex at a pixel of the 64 by 64 picture, at a depth, in a colour: placed in the space the painter clips in.
+        $space = $painter->clipSpace();
+        $at = fn (float $x, float $y, float $z, int $red, int $green, int $blue): string => pack(
+            'g3C4',
+            $x / 32.0 - 1.0,
+            $space->y_down ? ($y / 32.0 - 1.0) : (1.0 - $y / 32.0),
+            $z,
+            $red,
+            $green,
+            $blue,
+            255,
+        );
+        $layout = new VertexLayout(
+            16,
+            VertexStep::VERTEX,
+            new VertexAttribute(0, VertexFormat::FLOAT_3, 0),
+            new VertexAttribute(1, VertexFormat::UBYTE_4_NORMALIZED, 12),
+        );
+        $square = fn (float $z, int $red, int $green, int $blue): string => $at(16, 16, $z, $red, $green, $blue).$at(48, 16, $z, $red, $green, $blue).$at(16, 48, $z, $red, $green, $blue)
+            .$at(16, 48, $z, $red, $green, $blue).$at(48, 16, $z, $red, $green, $blue).$at(48, 48, $z, $red, $green, $blue);
+        $pixel = function (int $x, int $y) use ($painter): int {
+            $lent = $painter->memory();
+
+            return unpack('V', substr(bytesAt($lent->address, $lent->pitch, 64, 64), ($y * 64 + $x) * 4, 4))[1];
+        };
+        $frame = function (Closure $draws) use ($painter): void {
+            $painter->begin();
+            $painter->paint(0xFF0000FF);
+            $draws();
+            $painter->end();
+        };
+
+        expect($space->depth_from_zero)->toBeTrue()
+            ->and($space->y_down)->toBeTrue();
+
+        // Depth: a near red square and a far green one over the same pixels.
+        $near = $painter->mesh($square(0.25, 255, 0, 0), $layout);
+        $far = $painter->mesh($square(0.75, 0, 255, 0), $layout);
+        $tested = new DrawState(DepthCompare::LESS, true);
+
+        $frame(function () use ($painter, $near, $far, $tested): void {
+            $painter->draw('solid-mesh', $far, 6, state: $tested);
+            $painter->draw('solid-mesh', $near, 6, state: $tested);
+        });
+        $far_then_near = [$pixel(32, 32), $pixel(8, 8)];
+
+        $frame(function () use ($painter, $near, $far, $tested): void {
+            $painter->draw('solid-mesh', $near, 6, state: $tested);
+            $painter->draw('solid-mesh', $far, 6, state: $tested);
+        });
+        $near_then_far = $pixel(32, 32);
+
+        $frame(function () use ($painter, $near, $far): void {
+            $painter->draw('solid-mesh', $near, 6);
+            $painter->draw('solid-mesh', $far, 6);
+        });
+        $untested = $pixel(32, 32);
+
+        expect($far_then_near)->toBe([0xFFFF0000, 0xFF0000FF])
+            ->and($near_then_far)->toBe(0xFFFF0000)
+            ->and($untested)->toBe(0xFF00FF00);
+
+        // Facing: one triangle, its corners run counter-clockwise in the picture as it is shown, and then the other way.
+        $counter = $painter->mesh($at(16, 48, 0.5, 255, 255, 255).$at(48, 48, 0.5, 255, 255, 255).$at(32, 16, 0.5, 255, 255, 255), $layout);
+        $clockwise = $painter->mesh($at(16, 48, 0.5, 255, 255, 255).$at(32, 16, 0.5, 255, 255, 255).$at(48, 48, 0.5, 255, 255, 255), $layout);
+        $facing = [];
+
+        foreach ([
+            'counter, back culled' => [$counter, new DrawState(cull: CullMode::BACK)],
+            'clockwise, back culled' => [$clockwise, new DrawState(cull: CullMode::BACK)],
+            'clockwise is front, back culled' => [$clockwise, new DrawState(cull: CullMode::BACK, front: Winding::CLOCKWISE)],
+            'counter, front culled' => [$counter, new DrawState(cull: CullMode::FRONT)],
+            'clockwise, nothing culled' => [$clockwise, new DrawState()],
+        ] as $case => [$triangle, $state]) {
+            $frame(fn () => $painter->draw('solid-mesh', $triangle, 3, state: $state));
+            $facing[$case] = $pixel(32, 40);
+        }
+
+        expect($facing)->toBe([
+            'counter, back culled' => 0xFFFFFFFF,
+            'clockwise, back culled' => 0xFF0000FF,
+            'clockwise is front, back culled' => 0xFFFFFFFF,
+            'counter, front culled' => 0xFF0000FF,
+            'clockwise, nothing culled' => 0xFFFFFFFF,
+        ]);
+
+        // Indices: four corners, and six indices that make two triangles of them.
+        $corners = $painter->mesh($at(16, 16, 0.5, 255, 0, 0).$at(48, 16, 0.5, 255, 0, 0).$at(16, 48, 0.5, 255, 0, 0).$at(48, 48, 0.5, 255, 0, 0), $layout);
+        $indices = $painter->indices(pack('v*', 0, 1, 2, 2, 1, 3), IndexFormat::UINT_16);
+
+        $frame(fn () => $painter->draw('solid-mesh', $corners, 6, indices: $indices));
+        $both = [$pixel(24, 24), $pixel(40, 40)];
+
+        $frame(fn () => $painter->draw('solid-mesh', $corners, 3, indices: $indices, first: 3));
+        $second = [$pixel(24, 24), $pixel(40, 40)];
+
+        expect($both)->toBe([0xFFFF0000, 0xFFFF0000])
+            ->and($second)->toBe([0xFF0000FF, 0xFFFF0000]);
+
+        // Index data that is not whole 32-bit words, from memory: three 16-bit indices, the second triangle.
+        posi_mem_write($bytes, pack('v*', 2, 1, 3));
+        $three = $painter->indices(new MemorySpan($bytes, 6), IndexFormat::UINT_16);
+
+        $frame(fn () => $painter->draw('solid-mesh', $corners, 3, indices: $three));
+        $from_six_bytes = [$pixel(24, 24), $pixel(40, 40)];
+
+        expect($three?->count())->toBe(3)
+            ->and($from_six_bytes)->toBe([0xFF0000FF, 0xFFFF0000])
+            ->and($log->warnings())->toBe([]);
+
+        // Written over in place, from a string and then from memory; and a mesh made from memory.
+        $green = $at(16, 16, 0.5, 0, 255, 0).$at(48, 16, 0.5, 0, 255, 0).$at(16, 48, 0.5, 0, 255, 0).$at(48, 48, 0.5, 0, 255, 0);
+
+        expect($painter->update($corners, $green))->toBeTrue();
+        $frame(fn () => $painter->draw('solid-mesh', $corners, 6, indices: $indices));
+        $rewritten = $pixel(24, 24);
+
+        posi_mem_write($bytes, $at(16, 16, 0.5, 255, 255, 0).$at(48, 16, 0.5, 255, 255, 0).$at(16, 48, 0.5, 255, 255, 0).$at(48, 48, 0.5, 255, 255, 0));
+        $span = new MemorySpan($bytes, 64);
+
+        // The index set is written from its fourth index on: six bytes, at an offset of six.
+        expect($painter->update($corners, $span))->toBeTrue()
+            ->and($painter->update($indices, pack('v*', 1, 3, 2), 3))->toBeTrue();
+        $frame(fn () => $painter->draw('solid-mesh', $corners, 6, indices: $indices));
+        $from_memory = [$pixel(24, 24), $pixel(40, 40)];
+
+        $made_from_memory = $painter->mesh($span, $layout);
+        $frame(fn () => $painter->draw('solid-mesh', $made_from_memory, 6, indices: $indices));
+        $mesh_from_memory = $pixel(40, 40);
+
+        // Written over inside a frame, between two draws of it: the first draws what it held, the second what was written.
+        $frame(function () use ($painter, $corners, $indices, $green): void {
+            $painter->draw('solid-mesh', $corners, 3, indices: $indices);
+            $painter->update($corners, $green);
+            $painter->draw('solid-mesh', $corners, 3, indices: $indices, first: 3);
+        });
+        $in_a_frame = [$pixel(24, 24), $pixel(40, 40)];
+
+        expect($rewritten)->toBe(0xFF00FF00)
+            ->and($from_memory)->toBe([0xFFFFFF00, 0xFFFFFF00])
+            ->and($made_from_memory?->count())->toBe(4)
+            ->and($mesh_from_memory)->toBe(0xFFFFFF00)
+            ->and($in_a_frame)->toBe([0xFFFFFF00, 0xFF00FF00])
+            ->and($log->warnings())->toBe([]);
+
+        // Memory of fewer than four bytes is refused, and why is logged: Vulkan reads whole words.
+        expect($painter->indices(new MemorySpan($bytes, 2), IndexFormat::UINT_16))->toBeNull()
+            ->and(implode(' ', $log->warnings()))->toContain('memory of fewer than 4 bytes');
+    } finally {
+        $painter->release();
+        posi_mem_free($bytes);
+        expect($bridge->takeOffline())->toBeTrue();
+    }
+});
+
+it('reads a texture hard-edged or smooth, as a draw binds it, on every device', function () {
+    $log = new SceneLog();
+    $bridge = new VulkanPaintingBridge(makeVulkanApp($log));
+    expect($bridge->bringOnline())->toBeTrue(implode(' ', $log->warnings()));
+
+    $shaders = dirname(__DIR__).'/Fixtures/shaders';
+    $tiles = new ShaderSet('door', new Shader('tiles', null, [
+        new ShaderSource('glsl', ShaderStage::VERTEX, file_get_contents("{$shaders}/tiles.vert")),
+        new ShaderSource('glsl', ShaderStage::FRAGMENT, file_get_contents("{$shaders}/tiles.frag")),
+    ]));
+    $texels = posi_mem_alloc(16);
+    // Two columns: red on the left, green on the right, in both rows.
+    posi_mem_write($texels, pack('V4', 0xFFFF0000, 0xFF00FF00, 0xFFFF0000, 0xFF00FF00));
+    $image = new MemoryImage(2, 2, PixelFormat::ARGB8888, new PixelMemory($texels, 8));
+    $painter = $bridge->painter('texels');
+
+    try {
+        expect($painter->load(RoleShaders::set('glsl')))->toBeTrue()
+            ->and($painter->load($tiles))->toBeTrue()
+            ->and($painter->prepare(new SurfaceGeometry(64, 64)))->toBeTrue();
+
+        // One square over the middle of the picture, 32 pixels a side, showing the whole image.
+        $layout = new VertexLayout(
+            16,
+            VertexStep::INSTANCE,
+            new VertexAttribute(0, VertexFormat::FLOAT_2, 0),
+            new VertexAttribute(1, VertexFormat::UBYTE_4_NORMALIZED, 8),
+            new VertexAttribute(2, VertexFormat::UINT, 12),
+        );
+        $mesh = $painter->mesh(pack('g2C4V', 0.0, 0.0, 255, 255, 255, 255, 0), $layout);
+        $seen = [];
+
+        foreach (['hard' => ImageFilter::NEAREST, 'smooth' => ImageFilter::BILINEAR] as $how => $filter) {
+            $bound = new TextureBinding($image, $filter);
+            $painter->begin();
+            $painter->paint(0xFF0000FF);
+            $painter->draw('tiles', $mesh, 4, 1, pack('g4', 0.5, 0.5, 0.0, 0.0), [1 => $bound, 2 => $bound, 3 => $bound]);
+            $painter->end();
+            $lent = $painter->memory();
+            // A pixel left of the middle, between the two columns' centres.
+            $seen[$how] = unpack('V', substr(bytesAt($lent->address, $lent->pitch, 64, 64), (32 * 64 + 29) * 4, 4))[1];
+        }
+
+        expect($seen['hard'])->toBe(0xFFFF0000)
+            ->and($seen['smooth'])->not->toBe(0xFFFF0000)
+            ->and($seen['smooth'])->not->toBe(0xFF00FF00)
+            ->and($log->warnings())->toBe([]);
+    } finally {
+        $painter->release();
+        posi_mem_free($texels);
+        expect($bridge->takeOffline())->toBeTrue();
+    }
+});
+
+it('takes its shaders by promise and draws a package\'s drawer on a painting thread, in order with the commands around it', function () {
+    $run = WatchedScript::run(dirname(__DIR__).'/Fixtures/drawer-on-thread.php', [], 120.0);
+
+    expect($run['timed_out'])->toBeFalse('The thread route hung.')
+        ->and($run['result'])->toBe([
+            'taking_settled_at_return' => false,
+            'uploading_settled_at_return' => false,
+            'taken' => [true, true],
+            'prepared' => true,
+            'uploaded' => 'uploaded:6',
+            'frame' => ['ok' => true, 'error' => null],
+            // The rectangle under the drawer's square, the square, and the rectangle over it.
+            'under' => 0xFFFF0000,
+            'mesh' => 0xFF0000FF,
+            'over' => 0xFF00FF00,
+            'without' => ['ok' => true, 'error' => null],
+            'unknown' => 0xFFFF0000,
+            'released' => true,
+        ], $run['output']);
+})->skip(!extension_loaded('parallel'), 'A painting thread needs ext-parallel, which a thread-safe PHP loads.');
+
+it('draws into targets of a caller\'s own shape: a size, two colours, depth that is read, a target kept, and values past one, on every device', function () {
+    $log = new SceneLog();
+    $bridge = new VulkanPaintingBridge(makeVulkanApp($log));
+    expect($bridge->bringOnline())->toBeTrue(implode(' ', $log->warnings()));
+
+    $shaders = dirname(__DIR__).'/Fixtures/shaders';
+    $source = fn (ShaderStage $stage, string $file): ShaderSource => new ShaderSource('glsl', $stage, file_get_contents("{$shaders}/{$file}"));
+    $own = new ShaderSet(
+        'targets',
+        new Shader('solid-mesh', null, [$source(ShaderStage::VERTEX, 'solid-mesh.vert'), $source(ShaderStage::FRAGMENT, 'solid-mesh.frag')]),
+        new Shader('two-colours', null, [$source(ShaderStage::VERTEX, 'solid-mesh.vert'), $source(ShaderStage::FRAGMENT, 'two-colours.frag')]),
+        new Shader('tint', null, [$source(ShaderStage::VERTEX, 'tint.vert'), $source(ShaderStage::FRAGMENT, 'tint.frag')]),
+    );
+    $texel = posi_mem_alloc(4);
+    posi_mem_write($texel, pack('V', 0xFFFFFFFF));
+    $white = new MemoryImage(1, 1, PixelFormat::ARGB8888, new PixelMemory($texel, 4));
+    $painter = $bridge->painter('targets');
+
+    try {
+        // The application did not ask for depth in the frame: a target has depth of its own. The painter lends its memory, which every device paints into.
+        expect($painter->load(RoleShaders::set('glsl')))->toBeTrue()
+            ->and($painter->load($own))->toBeTrue()
+            ->and($painter->prepare(new SurfaceGeometry(64, 40)))->toBeTrue();
+
+        $down = $painter->clipSpace()->y_down;
+        $place = fn (float $x, float $y): array => [$x * 2.0 - 1.0, $down ? ($y * 2.0 - 1.0) : (1.0 - $y * 2.0)];
+
+        // A quad over part of whatever is drawn into, each side a fraction of it, reading the whole of a texture, first row at the top.
+        $read = fn (float $x0, float $x1): string => implode('', array_map(
+            fn (array $corner): string => pack('g4', ...$place($x0 + ($x1 - $x0) * $corner[0], $corner[1]), ...$corner),
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]],
+        ));
+        $reading = new VertexLayout(16, VertexStep::VERTEX, new VertexAttribute(0, VertexFormat::FLOAT_2, 0), new VertexAttribute(1, VertexFormat::FLOAT_2, 8));
+        $whole = $painter->mesh($read(0.0, 1.0), $reading);
+        $left_of_frame = $painter->mesh($read(0.0, 0.5), $reading);
+        $right_of_frame = $painter->mesh($read(0.5, 1.0), $reading);
+
+        // A coloured half of whatever is drawn into, at a depth.
+        $half = fn (float $x0, float $x1, float $z, int $red, int $green, int $blue): string => implode('', array_map(
+            fn (array $corner): string => pack('g3C4', ...$place($x0 + ($x1 - $x0) * $corner[0], $corner[1]), ...[$z, $red, $green, $blue, 255]),
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]],
+        ));
+        $solid = new VertexLayout(16, VertexStep::VERTEX, new VertexAttribute(0, VertexFormat::FLOAT_3, 0), new VertexAttribute(1, VertexFormat::UBYTE_4_NORMALIZED, 12));
+        $red_left = $painter->mesh($half(0.0, 0.5, 0.25, 255, 0, 0), $solid);
+        $green_right = $painter->mesh($half(0.5, 1.0, 0.75, 0, 255, 0), $solid);
+        $green_whole = $painter->mesh($half(0.0, 1.0, 0.5, 0, 255, 0), $solid);
+
+        $pixel = function (int $x, int $y) use ($painter): int {
+            $lent = $painter->memory();
+
+            return unpack('V', substr(bytesAt($lent->address, $lent->pitch, 64, 40), ($y * 64 + $x) * 4, 4))[1];
+        };
+        $channel = fn (int $pixel, int $shift): int => ($pixel >> $shift) & 0xFF;
+        $ones = pack('g4', 1.0, 1.0, 1.0, 1.0);
+        $show = fn ($mesh, $texture, ImageFilter $filter = ImageFilter::NEAREST, string $scale = '') => $painter->draw(
+            'tint', $mesh, 6, 1, ($scale === '') ? $ones : $scale, [1 => new TextureBinding($texture, $filter)],
+        );
+        $frame = function (Closure $draws) use ($painter): void {
+            $painter->begin();
+            $painter->paint(0xFF000000);
+            $draws();
+            $painter->end();
+        };
+
+        // A size: 32 by 20, blue with its left 15 pixels red, shown over a frame twice its size.
+        $small = $painter->target(new TargetShape(32, 20, samples: 1));
+        $seen = [];
+
+        foreach (['hard' => ImageFilter::NEAREST, 'smooth' => ImageFilter::BILINEAR] as $how => $filter) {
+            $frame(function () use ($painter, $small, $show, $whole, $filter): void {
+                $painter->into($small, function () use ($painter): void {
+                    $painter->paint(0xFF0000FF);
+                    $painter->fillRect(0.0, 0.0, 15.0, 20.0, 0xFFFF0000);
+                });
+                $show($whole, $small->color(), $filter);
+            });
+            $seen[$how] = [$pixel(29, 20), $pixel(30, 20)];
+        }
+
+        expect($small?->width())->toBe(32)
+            ->and($seen['hard'])->toBe([0xFFFF0000, 0xFF0000FF])
+            ->and($seen['smooth'][1])->not->toBe(0xFF0000FF)
+            ->and($seen['smooth'][1])->not->toBe(0xFFFF0000);
+
+        // Two colours written by one draw, each in its own texture: the second holds one channel.
+        $pair = $painter->target(new TargetShape(16, 16, [TextureFormat::BGRA_8, TextureFormat::R_8], samples: 1));
+
+        $frame(function () use ($painter, $pair, $show, $green_whole, $left_of_frame, $right_of_frame): void {
+            $painter->into($pair, fn () => $painter->draw('two-colours', $green_whole, 6));
+            $show($left_of_frame, $pair->color(0));
+            $show($right_of_frame, $pair->color(1));
+        });
+        $first = $pixel(16, 20);
+        $second = $pixel(48, 20);
+
+        expect($first)->toBe(0xFF00FF00)
+            ->and($channel($second, 16))->toBeGreaterThanOrEqual(127)
+            ->and($channel($second, 16))->toBeLessThanOrEqual(128)
+            ->and($second & 0xFFFF)->toBe(0);
+
+        // Depth written in one pass and read in the next: a near half, a far half, and the far value where nothing was drawn.
+        $deep = $painter->target(new TargetShape(16, 16, depth: true, reads_depth: true, samples: 1));
+        $tested = new DrawState(DepthCompare::LESS, true);
+
+        $frame(function () use ($painter, $deep, $show, $red_left, $whole, $tested): void {
+            $painter->into($deep, fn () => $painter->draw('solid-mesh', $red_left, 6, state: $tested));
+            $show($whole, $deep->depth());
+        });
+        $near = $channel($pixel(16, 20), 16);
+        $untouched = $channel($pixel(48, 20), 16);
+
+        $frame(function () use ($painter, $deep, $show, $green_right, $whole, $tested): void {
+            $painter->into($deep, fn () => $painter->draw('solid-mesh', $green_right, 6, state: $tested));
+            $show($whole, $deep->depth());
+        });
+        $far = $channel($pixel(48, 20), 16);
+
+        expect($deep?->depth())->not->toBeNull()
+            ->and($near)->toBeGreaterThanOrEqual(63)->toBeLessThanOrEqual(65)
+            ->and($far)->toBeGreaterThanOrEqual(190)->toBeLessThanOrEqual(192)
+            ->and($untouched)->toBe(255);
+
+        // A target entered twice: kept, it holds both draws; not kept, only the second. Four samples, as the frame has.
+        $kept = $painter->target(new TargetShape(16, 16));
+        $held = [];
+
+        foreach (['kept' => true, 'cleared' => false] as $how => $keeps) {
+            $frame(function () use ($painter, $kept, $show, $red_left, $green_right, $whole, $keeps): void {
+                $painter->into($kept, fn () => $painter->draw('solid-mesh', $red_left, 6));
+                $painter->into($kept, fn () => $painter->draw('solid-mesh', $green_right, 6), $keeps);
+                $show($whole, $kept->color());
+            });
+            $held[$how] = [$pixel(16, 20), $pixel(48, 20)];
+        }
+
+        expect($held['kept'])->toBe([0xFFFF0000, 0xFF00FF00])
+            ->and($held['cleared'])->toBe([0xFF000000, 0xFF00FF00]);
+
+        // Values past one: twice white, halved by a second pass. Sixteen-bit floats keep the two; eight bits hold it at one.
+        $doubled = pack('g4', 2.0, 2.0, 2.0, 2.0);
+        $halved = pack('g4', 0.5, 0.5, 0.5, 0.5);
+        $through = [];
+
+        foreach (['floats' => TextureFormat::RGBA_16_FLOAT, 'bytes' => TextureFormat::BGRA_8] as $how => $format) {
+            $wide = $painter->target(new TargetShape(16, 16, [$format], samples: 1));
+            $frame(function () use ($painter, $wide, $show, $whole, $white, $doubled, $halved): void {
+                $painter->into($wide, fn () => $show($whole, $white, ImageFilter::NEAREST, $doubled));
+                $show($whole, $wide->color(), ImageFilter::NEAREST, $halved);
+            });
+            $through[$how] = $pixel(32, 20);
+        }
+
+        expect($through['floats'])->toBe(0xFFFFFFFF)
+            ->and($channel($through['bytes'], 16))->toBeGreaterThanOrEqual(127)->toBeLessThanOrEqual(128)
+            ->and($log->warnings())->toBe([]);
+
+        // What the library cannot make is refused, with the reason logged.
+        expect($painter->target(new TargetShape(16, 16, [TextureFormat::BGRA_8, TextureFormat::R_8])))->toBeNull()
+            ->and($painter->target(new TargetShape($bridge->api()->targetLimits()['side'] + 1, 16, samples: 1)))->toBeNull()
+            ->and(implode(' ', $log->warnings()))->toContain('more than one colour has one sample')
+            ->and(implode(' ', $log->warnings()))->toContain("at most {$bridge->api()->targetLimits()['side']} pixels a side");
+    } finally {
+        $painter->release();
+        posi_mem_free($texel);
+        expect($bridge->takeOffline())->toBeTrue();
+    }
+});
+
+it('draws into a target of a drawer\'s own on a painting thread and shows it hard-edged at twice its size, on every device', function () {
+    $run = WatchedScript::run(dirname(__DIR__).'/Fixtures/targets-on-thread.php', [], 120.0);
+
+    expect($run['timed_out'])->toBeFalse('The thread route hung.')
+        ->and($run['result'])->toBe([
+            'taken' => [true, true],
+            'prepared' => true,
+            'made' => 'made:32x20',
+            'frame' => ['ok' => true, 'error' => null],
+            // The target's red left 15 pixels end at the frame's thirtieth; the rest is its blue.
+            'pixels' => [0xFFFF0000, 0xFFFF0000, 0xFF0000FF, 0xFF0000FF],
+            'released' => true,
+        ], $run['output']);
+})->skip(!extension_loaded('parallel'), 'A painting thread needs ext-parallel, which a thread-safe PHP loads.');
+
