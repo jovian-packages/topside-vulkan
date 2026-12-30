@@ -13,6 +13,7 @@ use VkDescriptorSetLayout;
 use VkDescriptorImageInfo;
 use VkDescriptorBufferInfo;
 use VkDescriptorPoolCreateInfo;
+use VkComputePipelineCreateInfo;
 use VkPipelineLayoutCreateInfo;
 use VkDescriptorSetAllocateInfo;
 use VkDescriptorSetLayoutBinding;
@@ -45,11 +46,12 @@ use Surface\Contracts\Painting\Shading\DepthCompare;
  *
  * A SPIR-V module says what it binds and PHP reads no module, so a descriptor layout comes from the
  * draw: binding 0 a uniform buffer read at the draw's offset, and a combined image sampler at each
- * binding the draw brings a texture at. Vulkan lets a layout hold bindings a shader does not use.
+ * binding the draw brings a texture at, and a storage buffer at each it brings a buffer at. Vulkan lets
+ * a layout hold bindings a shader does not use. A compute's layout is made the same way, for its stage.
  */
 final class VulkanPipelines
 {
-    /** @var array<string, array{0: VkDescriptorSetLayout, 1: VkPipelineLayout}|false> by the texture bindings a draw brings */
+    /** @var array<string, array{0: VkDescriptorSetLayout, 1: VkPipelineLayout}|false> by the texture and buffer bindings a draw brings */
     private array $layouts = [];
 
     /** @var array<string, VkPipeline|false> */
@@ -72,20 +74,25 @@ final class VulkanPipelines
      * neither.
      *
      * @param list<int> $bindings sorted
+     * @param list<int> $buffers sorted
      * @return array{0: VkDescriptorSetLayout, 1: VkPipelineLayout}|null
      */
-    public function layout(array $bindings): ?array
+    public function layout(array $bindings, array $buffers = [], bool $computes = false): ?array
     {
-        $key = implode(',', $bindings);
+        $key = implode(',', $bindings).'|'.implode(',', $buffers).($computes ? '|computes' : '');
 
         if (!array_key_exists($key, $this->layouts)) {
-            $stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+            $stages = $computes ? VK_SHADER_STAGE_COMPUTE_BIT : (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
             $described = [self::binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, $stages)];
 
             foreach ($bindings as $binding) {
                 if ($binding !== 0) {
                     $described[] = self::binding($binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, $stages);
                 }
+            }
+
+            foreach ($buffers as $binding) {
+                $described[] = self::binding($binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, $stages);
             }
 
             $info = new VkDescriptorSetLayoutCreateInfo();
@@ -115,13 +122,18 @@ final class VulkanPipelines
      *
      * @param list<int> $bindings sorted
      * @param array<int, array{0: mixed, 1: \Surface\Contracts\Drawing\Commands\ImageFilter, 2: \Surface\Contracts\Drawing\Commands\Spread}> $textures
+     * @param array<int, VkBuffer> $buffers by binding
      */
-    public function set(VkDescriptorSetLayout $layout, array $bindings, VkBuffer $buffer, int $range, array $textures): ?VkDescriptorSet
+    public function set(VkDescriptorSetLayout $layout, array $bindings, VkBuffer $buffer, int $range, array $textures, array $buffers = []): ?VkDescriptorSet
     {
         $key = implode(',', $bindings).'|'.spl_object_id($buffer).'|'.$range;
 
         foreach ($textures as $binding => [$native, $filter, $spread]) {
             $key .= "|{$binding}:".spl_object_id($native).":{$filter->name}:{$spread->name}";
+        }
+
+        foreach ($buffers as $binding => $held) {
+            $key .= "|{$binding}=".spl_object_id($held);
         }
 
         if (!is_null($this->last_set) && ($key === $this->last_key)) {
@@ -168,6 +180,19 @@ final class VulkanPipelines
             $write->descriptorCount = 1;
             $write->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             $write->pImageInfo = [$image];
+            $writes[] = $write;
+        }
+
+        foreach ($buffers as $binding => $held) {
+            $whole = new VkDescriptorBufferInfo();
+            $whole->buffer = $held;
+            $whole->range = VK_WHOLE_SIZE;
+            $write = new VkWriteDescriptorSet();
+            $write->dstSet = $set;
+            $write->dstBinding = $binding;
+            $write->descriptorCount = 1;
+            $write->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            $write->pBufferInfo = [$whole];
             $writes[] = $write;
         }
 
@@ -226,7 +251,7 @@ final class VulkanPipelines
             $draw->cull->value,
             ($draw->cull === CullMode::NONE) ? 'either' : $draw->front->value,
             $draw->strip ? 'strip' : 'list',
-            implode(',', $bindings),
+            implode(',', $bindings).';'.implode(',', array_keys($draw->buffers)),
             $shaped?->signature() ?? 'frame',
         ]);
 
@@ -274,9 +299,29 @@ final class VulkanPipelines
     }
 
     /**
+     * The pipeline for a compute program and the layout it is run with, made once for each; null when
+     * Vulkan made none, with $result its answer.
+     */
+    public function computing(VulkanCompute $program, VkPipelineLayout $layout, ?int &$result = null): ?VkPipeline
+    {
+        $result = VK_SUCCESS;
+        $key = spl_object_id($program).'|computes|'.spl_object_id($layout);
+
+        if (!array_key_exists($key, $this->pipelines)) {
+            $info = new VkComputePipelineCreateInfo();
+            $info->stage = self::stage(VK_SHADER_STAGE_COMPUTE_BIT, $program->module, $program->entry);
+            $info->layout = $layout;
+            $result = vkCreateComputePipelines($this->api->device(), 0, 1, [$info], 0, $pipelines);
+            $this->pipelines[$key] = ($result === VK_SUCCESS) ? $pipelines[0] : false;
+        }
+
+        return $this->pipelines[$key] ?: null;
+    }
+
+    /**
      * Destroys the pipelines made from a program that is being let go.
      */
-    public function forget(VulkanProgram $program): void
+    public function forget(VulkanProgram|VulkanCompute $program): void
     {
         $prefix = spl_object_id($program).'|';
 
@@ -336,8 +381,11 @@ final class VulkanPipelines
                 $images->descriptorCount = 4096;
                 $info = new VkDescriptorPoolCreateInfo();
                 $info->maxSets = 1024;
-                $info->poolSizeCount = 2;
-                $info->pPoolSizes = [$blocks, $images];
+                $stored = new VkDescriptorPoolSize();
+                $stored->type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                $stored->descriptorCount = 4096;
+                $info->poolSizeCount = 3;
+                $info->pPoolSizes = [$blocks, $images, $stored];
 
                 if (vkCreateDescriptorPool($this->api->device(), $info, 0, $pool) !== VK_SUCCESS) {
                     return null;

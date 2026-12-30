@@ -7,6 +7,7 @@ use VkQueue;
 use VkBuffer;
 use VkDevice;
 use VkSampler;
+use VkFence;
 use VkInstance;
 use VkImageView;
 use VkRenderPass;
@@ -82,6 +83,9 @@ class VulkanPaintingAPI extends PaintingAPI
     private int $max_side = 0;
     private int $max_colors = 0;
 
+    /** @var array{bytes: int, groups: array{0: int, 1: int, 2: int}}|null what the queue computes, as the device reports it; null for a queue that does not */
+    private ?array $compute_limits = null;
+
     /** @var array<string, VkSampler> by filter and spread */
     private array $samplers = [];
 
@@ -96,14 +100,14 @@ class VulkanPaintingAPI extends PaintingAPI
      * $depth, the image every target tests its stencil in carries depth as well, kept between passes
      * and cleared to the far value wherever colour is cleared.
      */
-    public function open(?string $named, bool $depth = false): ?string
+    public function open(?string $named, bool $depth = false, ?string $prefer = null, int $minimum = 4198400): ?string
     {
         if (!is_null($this->device)) {
             return null;
         }
 
         $this->depth = $depth;
-        $refusal = $this->makeInstance() ?? $this->choose($named) ?? $this->makeDevice() ?? $this->makeRenderPasses();
+        $refusal = $this->makeInstance() ?? $this->choose($named, $prefer, $minimum) ?? $this->makeDevice() ?? $this->makeRenderPasses();
 
         if (!is_null($refusal)) {
             $this->close();
@@ -195,6 +199,17 @@ class VulkanPaintingAPI extends PaintingAPI
     public function targetLimits(): array
     {
         return ['side' => $this->max_side, 'colors' => $this->max_colors];
+    }
+
+    /**
+     * The most bytes a shader reads in one buffer and the most groups along each axis, as the device
+     * reports them; null when its queue runs no compute shader.
+     *
+     * @return array{bytes: int, groups: array{0: int, 1: int, 2: int}}|null
+     */
+    public function computeLimits(): ?array
+    {
+        return $this->compute_limits;
     }
 
     /**
@@ -461,19 +476,49 @@ class VulkanPaintingAPI extends PaintingAPI
         $submit->signalSemaphoreCount = count($signal);
         $submit->pSignalSemaphores = $signal;
 
+        [$results, $fence] = $this->fenced($submit);
+
+        if (!is_null($fence)) {
+            $results = vkWaitForFences($this->device, 1, [$fence], true, PHP_INT_MAX);
+            vkDestroyFence($this->device, $fence, 0);
+        }
+
+        return $results;
+    }
+
+    /**
+     * Ends the buffer and submits it, waiting for nothing: the fence the device raises once it has run
+     * it, or null when it was not submitted.
+     */
+    public function start(VkCommandBuffer $commands): ?VkFence
+    {
+        if (vkEndCommandBuffer($commands) !== VK_SUCCESS) {
+            return null;
+        }
+
+        $submit = new VkSubmitInfo();
+        $submit->commandBufferCount = 1;
+        $submit->pCommandBuffers = [$commands];
+
+        return $this->fenced($submit)[1];
+    }
+
+    /**
+     * @return array{0: int, 1: VkFence|null} Vulkan's answer, and the fence when it took the work
+     */
+    private function fenced(VkSubmitInfo $submit): array
+    {
         if (vkCreateFence($this->device, new VkFenceCreateInfo(), 0, $fence) !== VK_SUCCESS) {
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+            return [VK_ERROR_OUT_OF_HOST_MEMORY, null];
         }
 
         $results = vkQueueSubmit($this->queue, 1, [$submit], $fence);
 
-        if ($results === VK_SUCCESS) {
-            $results = vkWaitForFences($this->device, 1, [$fence], true, PHP_INT_MAX);
+        if ($results !== VK_SUCCESS) {
+            vkDestroyFence($this->device, $fence, 0);
         }
 
-        vkDestroyFence($this->device, $fence, 0);
-
-        return $results;
+        return [$results, ($results === VK_SUCCESS) ? $fence : null];
     }
 
     /**
@@ -716,6 +761,7 @@ class VulkanPaintingAPI extends PaintingAPI
         ];
         $app = new VkApplicationInfo();
         $app->pApplicationName = 'Venusian Topside';
+        // Declare the highest API used. The optional host-copy path is gated on the device below.
         $app->apiVersion = VK_API_VERSION_1_4;
         $info = new VkInstanceCreateInfo();
         $info->pApplicationInfo = $app;
@@ -736,36 +782,21 @@ class VulkanPaintingAPI extends PaintingAPI
      * The device named, or the first with a graphics queue that is not a CPU device, or a CPU device
      * when there is no other; and the first of its stencil formats it renders to.
      */
-    private function choose(?string $named): ?string
+    private function choose(?string $named, ?string $prefer, int $minimum): ?string
     {
         vkEnumeratePhysicalDevices($this->instance, $count, null);
         vkEnumeratePhysicalDevices($this->instance, $count, $devices);
-        $chosen = [];
-        $seen = [];
-
+        $available = [];
         foreach ($devices ?? [] as $candidate) {
             vkGetPhysicalDeviceProperties($candidate, $properties);
             vkGetPhysicalDeviceQueueFamilyProperties($candidate, $families, null);
             vkGetPhysicalDeviceQueueFamilyProperties($candidate, $families, $list);
             $family = array_key_first(array_filter($list ?? [], fn ($queue): bool => ($queue->queueFlags & VK_QUEUE_GRAPHICS_BIT) !== 0));
-            $seen[] = $properties->deviceName;
-
-            if (is_null($family) || (!is_null($named) && ($named !== '') && (stripos($properties->deviceName, $named) === false))) {
-                continue;
-            }
-
-            $chosen[($properties->deviceType === VK_PHYSICAL_DEVICE_TYPE_CPU) ? 1 : 0] ??= [$candidate, $family, $properties];
+            $available[] = [$candidate, $family, $properties];
         }
-
-        ksort($chosen);
-        $first = reset($chosen);
-
-        if ($first === false) {
-            $found = empty($seen) ? 'none' : implode(', ', $seen);
-
-            return (is_null($named) || ($named === ''))
-                ? "no Vulkan device has a graphics queue; the devices are: {$found}"
-                : "no Vulkan device with a graphics queue is named like [{$named}]; the devices are: {$found}";
+        $first = self::selectDevice($available, $named, $prefer, $minimum);
+        if (is_string($first)) {
+            return $first;
         }
 
         [$this->physical, $this->family, $properties] = $first;
@@ -773,11 +804,19 @@ class VulkanPaintingAPI extends PaintingAPI
         $this->uniform_alignment = max(4, $properties->limits->minUniformBufferOffsetAlignment);
         $this->max_side = min($properties->limits->maxImageDimension2D, $properties->limits->maxFramebufferWidth, $properties->limits->maxFramebufferHeight);
         $this->max_colors = $properties->limits->maxColorAttachments;
-        $offered = new VkPhysicalDeviceHostImageCopyFeatures();
-        $features = new VkPhysicalDeviceFeatures2();
-        $features->pNext = $offered;
-        vkGetPhysicalDeviceFeatures2($this->physical, $features);
-        $this->host_copy = ($properties->apiVersion >= VK_API_VERSION_1_4) && $offered->hostImageCopy;
+        vkGetPhysicalDeviceQueueFamilyProperties($this->physical, $families, null);
+        vkGetPhysicalDeviceQueueFamilyProperties($this->physical, $families, $queues);
+        $this->compute_limits = (($queues[$this->family]->queueFlags & VK_QUEUE_COMPUTE_BIT) !== 0)
+            ? ['bytes' => $properties->limits->maxStorageBufferRange, 'groups' => array_slice($properties->limits->maxComputeWorkGroupCount, 0, 3)]
+            : null;
+        $this->host_copy = false;
+        if ($properties->apiVersion >= VK_API_VERSION_1_4) {
+            $offered = new VkPhysicalDeviceHostImageCopyFeatures();
+            $features = new VkPhysicalDeviceFeatures2();
+            $features->pNext = $offered;
+            vkGetPhysicalDeviceFeatures2($this->physical, $features);
+            $this->host_copy = $offered->hostImageCopy;
+        }
         vkGetPhysicalDeviceMemoryProperties($this->physical, $memory);
         $this->memory_types = array_map(fn ($type): int => $type->propertyFlags, $memory->memoryTypes);
         $this->stencil_format = 0;
@@ -799,6 +838,38 @@ class VulkanPaintingAPI extends PaintingAPI
         $wanted = $this->depth ? 'format with depth and stencil' : 'stencil format';
 
         return ($this->stencil_format === 0) ? "Vulkan device [{$this->device_name}] renders to no {$wanted}" : null;
+    }
+
+    /** Each entry is a physical device, its graphics queue index (if any), and its properties. */
+    public static function selectDevice(array $available, ?string $named, ?string $prefer, int $minimum): array|string
+    {
+        $chosen = [];
+        $seen = [];
+        foreach ($available as [$candidate, $family, $properties]) {
+            $seen[] = $properties->deviceName.' API '.$properties->apiVersion;
+            if ($properties->apiVersion < $minimum) {
+                continue;
+            }
+
+            if (is_null($family) || (!is_null($named) && ($named !== '') && (stripos($properties->deviceName, $named) === false))) {
+                continue;
+            }
+
+            $chosen[(int) (($properties->deviceType === VK_PHYSICAL_DEVICE_TYPE_CPU) !== ($prefer === 'cpu'))] ??= [$candidate, $family, $properties];
+        }
+
+        ksort($chosen);
+        $first = reset($chosen);
+
+        if ($first === false) {
+            $found = empty($seen) ? 'none' : implode(', ', $seen);
+
+            return (is_null($named) || ($named === ''))
+                ? "no Vulkan device has a graphics queue and API >= {$minimum}; the devices are: {$found}"
+                : "no Vulkan device with a graphics queue is named like [{$named}]; the devices are: {$found}";
+        }
+
+        return $first;
     }
 
     private function makeDevice(): ?string

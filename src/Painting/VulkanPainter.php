@@ -2,11 +2,14 @@
 
 namespace Jovian\Graphics\Vulkan\Painting;
 
+use VkImage;
 use VkBuffer;
 use VkViewport;
 use VkBufferCopy;
 use VkClearRect;
 use VkClearValue;
+use VkShaderModule;
+use VkMemoryBarrier;
 use VkDeviceMemory;
 use VkCommandBuffer;
 use VkClearAttachment;
@@ -17,7 +20,8 @@ use VkRenderPassBeginInfo;
 use VkClearDepthStencilValue;
 use VkShaderModuleCreateInfo;
 use Surface\Painting\Shading\ShaderDraw;
-use Surface\Painting\Shading\ShaderPainter;
+use Surface\Painting\Shading\ShaderCompute;
+use Surface\Painting\Shading\ComputingPainter;
 use Surface\Contracts\Drawing\PixelFormat;
 use Surface\Contracts\Drawing\PixelMemory;
 use Surface\Contracts\Drawing\MemorySpan;
@@ -26,6 +30,7 @@ use Surface\Contracts\Drawing\SurfaceGeometry;
 use Surface\Contracts\Drawing\Commands\Rect;
 use Surface\Contracts\Drawing\Commands\Image;
 use Surface\Contracts\Painting\PaintingStatus;
+use Surface\Contracts\Painting\Shading\DataFormat;
 use Surface\Contracts\Painting\Shading\VertexStep;
 use Surface\Contracts\Painting\Shading\IndexFormat;
 use Surface\Contracts\Painting\Shading\ShaderSource;
@@ -46,7 +51,7 @@ use Surface\Contracts\Painting\Shading\PresentSync;
  * vkCmdUpdateBuffer writes whole 32-bit words at an offset that is one. Bytes that are not so go
  * into a staging buffer first and are copied from it, which has no such rule: see recordWrite().
  */
-class VulkanPainter extends ShaderPainter
+class VulkanPainter extends ComputingPainter
 {
     private VulkanFrame $frame;
     private VulkanPipelines $pipelines;
@@ -62,6 +67,9 @@ class VulkanPainter extends ShaderPainter
     /** @var list<array{0: VkBuffer, 1: VkDeviceMemory}> staging buffers a frame's commands copy from, let go once the device has run them */
     private array $staged = [];
 
+    /** Whether what is recorded was asked for outside a frame, and no frame has drawn since. */
+    private bool $ahead = false;
+
     public function __construct(
         string $name,
         VulkanPaintingBridge $bridge,
@@ -69,7 +77,7 @@ class VulkanPainter extends ShaderPainter
         private readonly string $language,
     ) {
         parent::__construct($name, $bridge);
-        $this->frame = new VulkanFrame($api);
+        $this->frame = new VulkanFrame($api, $this->frameDone(...));
         $this->pipelines = new VulkanPipelines($api);
         $this->output = new VulkanOutput($api, $this->frame);
     }
@@ -155,41 +163,61 @@ class VulkanPainter extends ShaderPainter
 
     protected function compileShader(ShaderSource $vertex, ShaderSource $fragment): mixed
     {
-        $modules = [];
+        $first = $this->module($vertex);
+        $second = is_null($first) ? null : $this->module($fragment);
 
-        foreach ([$vertex, $fragment] as $source) {
-            $info = new VkShaderModuleCreateInfo();
-            $info->pCode = $source->code;
-            $info->codeSize = strlen($source->code);
-            $whole = ($info->codeSize > 0) && (($info->codeSize % 4) === 0);
-            $made = ($whole && !is_null($this->api->device())) ? vkCreateShaderModule($this->api->device(), $info, 0, $module) : null;
-
-            if ($made !== VK_SUCCESS) {
-                $reason = $whole ? 'VkResult '.($made ?? 'none: the device is gone') : 'it is not whole 32-bit words';
-                $this->bridge->logFailure(
-                    "Painter [{$this->name}] could not make a Vulkan module of a {$source->stage->value} stage of {$info->codeSize} bytes: {$reason}.",
-                );
-
-                foreach ($modules as $kept) {
-                    vkDestroyShaderModule($this->api->device(), $kept, 0);
-                }
-
-                return null;
+        if (is_null($second)) {
+            if (!is_null($first)) {
+                vkDestroyShaderModule($this->api->device(), $first, 0);
             }
 
-            $modules[] = $module;
+            return null;
         }
 
-        return new VulkanProgram($modules[0], $vertex->entry, $modules[1], $fragment->entry);
+        return new VulkanProgram($first, $vertex->entry, $second, $fragment->entry);
+    }
+
+    protected function compileCompute(ShaderSource $source): mixed
+    {
+        $module = $this->module($source);
+
+        return is_null($module) ? null : new VulkanCompute($module, $source->entry);
+    }
+
+    /**
+     * A stage's module; null, with the reason logged, when Vulkan made none.
+     */
+    private function module(ShaderSource $source): ?VkShaderModule
+    {
+        $info = new VkShaderModuleCreateInfo();
+        $info->pCode = $source->code;
+        $info->codeSize = strlen($source->code);
+        $whole = ($info->codeSize > 0) && (($info->codeSize % 4) === 0);
+        $made = ($whole && !is_null($this->api->device())) ? vkCreateShaderModule($this->api->device(), $info, 0, $module) : null;
+
+        if ($made !== VK_SUCCESS) {
+            $reason = $whole ? 'VkResult '.($made ?? 'none: the device is gone') : 'it is not whole 32-bit words';
+            $this->bridge->logFailure(
+                "Painter [{$this->name}] could not make a Vulkan module of a {$source->stage->value} stage of {$info->codeSize} bytes: {$reason}.",
+            );
+
+            return null;
+        }
+
+        return $module;
     }
 
     protected function freeShader(mixed $program): void
     {
         if (($program instanceof VulkanProgram) && !is_null($this->api->device())) {
-            vkDeviceWaitIdle($this->api->device());
+            $this->idle();
             $this->pipelines->forget($program);
             vkDestroyShaderModule($this->api->device(), $program->vertex, 0);
             vkDestroyShaderModule($this->api->device(), $program->fragment, 0);
+        } elseif (($program instanceof VulkanCompute) && !is_null($this->api->device())) {
+            $this->idle();
+            $this->pipelines->forget($program);
+            vkDestroyShaderModule($this->api->device(), $program->module, 0);
         }
     }
 
@@ -256,6 +284,27 @@ class VulkanPainter extends ShaderPainter
         $this->freeOffscreen($target);
     }
 
+    /**
+     * The swapchain and the surface made on a window are kept through each time the painter is
+     * prepared again on it. Leaving the window, they are destroyed here, once nothing drawn is still
+     * in use, so the window can be closed after.
+     */
+    protected function forgetHandle(): void
+    {
+        if (is_null($this->window)) {
+            return;
+        }
+
+        $device = $this->api->device();
+
+        if (!is_null($device)) {
+            $this->idle();
+        }
+
+        $this->window->release();
+        $this->window = null;
+    }
+
     protected function makeOffscreen(int $width, int $height): mixed
     {
         return $this->ready() ? $this->images($width, $height, false) : null;
@@ -269,7 +318,7 @@ class VulkanPainter extends ShaderPainter
             return;
         }
 
-        vkDeviceWaitIdle($device);
+        $this->idle();
         vkDestroyFramebuffer($device, $target->framebuffer, 0);
 
         foreach (array_filter([...$target->views, $target->readback_view]) as $view) {
@@ -432,7 +481,7 @@ class VulkanPainter extends ShaderPainter
             return;
         }
 
-        vkDeviceWaitIdle($device);
+        $this->idle();
         vkDestroyFramebuffer($device, $target->framebuffer, 0);
 
         if (!is_null($target->depth_view)) {
@@ -491,7 +540,7 @@ class VulkanPainter extends ShaderPainter
                 );
                 vkCmdCopyBufferToImage($commands, $staging[0], $made[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, [$copy]);
                 vkCmdPipelineBarrier(
-                    $commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, [], 0, [],
+                    $commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, [], 0, [],
                     1, [$this->api->barrier($made[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)],
                 );
             });
@@ -516,7 +565,7 @@ class VulkanPainter extends ShaderPainter
     protected function freeTexture(mixed $texture): void
     {
         if (($texture instanceof VulkanTexture) && !is_null($this->api->device())) {
-            vkDeviceWaitIdle($this->api->device());
+            $this->idle();
             $this->destroyImage([$texture->image, $texture->memory, $texture->view]);
         }
     }
@@ -537,7 +586,7 @@ class VulkanPainter extends ShaderPainter
     protected function freeMesh(mixed $mesh): void
     {
         if (is_array($mesh) && !is_null($this->api->device())) {
-            vkDeviceWaitIdle($this->api->device());
+            $this->idle();
             $this->discard([$mesh]);
         }
     }
@@ -560,6 +609,274 @@ class VulkanPainter extends ShaderPainter
     protected function writeIndices(mixed $indices, string|MemorySpan $data, int $offset): bool
     {
         return $this->rewrite($indices, $data, $offset, VK_ACCESS_INDEX_READ_BIT);
+    }
+
+    protected function dataSide(): int
+    {
+        return $this->api->targetLimits()['side'];
+    }
+
+    protected function makeData(string|MemorySpan $bytes, DataFormat $format, int $width, int $height): mixed
+    {
+        $made = $this->ready() ? $this->api->image(
+            self::dataFormat($format), $width, $height, VK_SAMPLE_COUNT_1_BIT,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+        ) : null;
+        $staged = null;
+        $ran = is_null($made) ? null : $this->frame->atOnce(function (VkCommandBuffer $commands) use ($made, $bytes, $width, $height, &$staged): void {
+            $staged = $this->recordRows($commands, $made[0], $bytes, $width, 0, $height, VK_IMAGE_LAYOUT_UNDEFINED);
+        });
+        $this->discard($staged ?? []);
+
+        if (($ran !== VK_SUCCESS) || is_null($staged)) {
+            if (!is_null($made)) {
+                $this->destroyImage($made);
+            }
+
+            return null;
+        }
+
+        return new VulkanTexture($made[0], $made[1], $made[2]);
+    }
+
+    /**
+     * Inside a frame the write is recorded with the frame's commands, so it lies in order with the
+     * draws before and after it; outside one it runs at once.
+     */
+    protected function writeData(mixed $native, string|MemorySpan $bytes, DataFormat $format, int $width, int $row, int $rows): bool
+    {
+        if (!($native instanceof VulkanTexture) || !$this->ready()) {
+            return false;
+        }
+
+        $record = fn (VkCommandBuffer $commands): ?array => $this->recordRows(
+            $commands, $native->image, $bytes, $width, $row, $rows, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        );
+
+        if ($this->status() === PaintingStatus::PAINTING) {
+            $commands = $this->frame->commands();
+            $staged = is_null($commands) ? null : $record($commands);
+            $this->staged = [...$this->staged, ...($staged ?? [])];
+
+            return !is_null($staged);
+        }
+
+        $this->catchUp();
+        $staged = null;
+        $ran = $this->frame->atOnce(function (VkCommandBuffer $commands) use ($record, &$staged): void {
+            $staged = $record($commands);
+        });
+        $this->discard($staged ?? []);
+
+        return ($ran === VK_SUCCESS) && !is_null($staged);
+    }
+
+    protected function freeData(mixed $native): void
+    {
+        $this->freeTexture($native);
+    }
+
+    protected function computeLimits(): array
+    {
+        return $this->api->computeLimits() ?? ['bytes' => 0, 'groups' => [0, 0, 0]];
+    }
+
+    protected function makeComputeBuffer(int $bytes, string|MemorySpan|null $from): mixed
+    {
+        $usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+
+        if (!is_null($from)) {
+            return $this->upload($from, $usage, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 'a buffer', $this->shaderStages());
+        }
+
+        return $this->ready()
+            ? $this->api->buffer(intdiv($bytes + 3, 4) * 4, $usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+            : null;
+    }
+
+    /**
+     * Commands that are recorded and not yet run may read it: it goes once they are done.
+     */
+    protected function freeComputeBuffer(mixed $native): void
+    {
+        if ($this->frame->recording()) {
+            $this->staged[] = $native;
+        } elseif (!is_null($this->api->device())) {
+            vkDeviceWaitIdle($this->api->device());
+            $this->discard([$native]);
+        }
+    }
+
+    protected function writeComputeBuffer(mixed $native, string|MemorySpan $from, int $first): bool
+    {
+        $commands = $this->recorded();
+
+        if (is_null($commands)) {
+            return false;
+        }
+
+        $this->inOrder($commands);
+        $this->api->update($commands, $native[0], $first, ($from instanceof MemorySpan) ? $from->address : $from, self::lengthOf($from));
+        $this->inOrder($commands);
+
+        return true;
+    }
+
+    protected function runCompute(ShaderCompute $compute): bool
+    {
+        if (is_null($this->api->computeLimits())) {
+            $this->bridge->logFailure("Painter [{$this->name}] cannot compute: the queue of Vulkan device [{$this->api->deviceName()}] runs no compute shader.");
+
+            return false;
+        }
+
+        $commands = ($compute->program instanceof VulkanCompute) ? $this->recorded() : null;
+
+        if (is_null($commands)) {
+            return false;
+        }
+
+        $bindings = array_keys($compute->textures);
+        $buffers = array_map(fn (array $given) => $given[0][0], $compute->buffers);
+        $stored = array_keys($buffers);
+        sort($bindings);
+        sort($stored);
+        $values = VulkanShapes::padded($compute->values);
+        $placed = ($values === '') ? [$this->frame->anyData(), 0] : $this->frame->place($values, $this->api->uniformAlignment());
+        $layout = $this->pipelines->layout($bindings, $stored, true);
+        $made = VK_SUCCESS;
+        $pipeline = is_null($layout) ? null : $this->pipelines->computing($compute->program, $layout[1], $made);
+        $set = (is_null($pipeline) || is_null($placed[0] ?? null))
+            ? null
+            : $this->pipelines->set($layout[0], $bindings, $placed[0], max(16, strlen($values)), $compute->textures, $buffers);
+
+        if (is_null($set)) {
+            $this->bridge->logFailure("Painter [{$this->name}] could not make a Vulkan compute pipeline or its descriptor set, VkResult {$made}.");
+
+            return false;
+        }
+
+        $this->inOrder($commands);
+        vkCmdBindPipeline($commands, VK_PIPELINE_BIND_POINT_COMPUTE, $pipeline);
+        vkCmdBindDescriptorSets($commands, VK_PIPELINE_BIND_POINT_COMPUTE, $layout[1], 0, 1, [$set], 1, [$placed[1]]);
+        vkCmdDispatch($commands, ...$compute->groups);
+        $this->inOrder($commands);
+
+        return true;
+    }
+
+    /**
+     * Copied into a buffer kept mapped at an address, and handed to the device with everything
+     * recorded before it.
+     */
+    protected function startRead(mixed $native, int $bytes, mixed $lent): mixed
+    {
+        $commands = $this->recorded();
+        $size = intdiv($bytes + 3, 4) * 4;
+        $into = is_null($commands) ? null : (($lent instanceof VulkanLent) ? [$lent->buffer, $lent->memory] : $this->api->buffer(
+            $size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        ));
+
+        if (is_null($into)) {
+            return null;
+        }
+
+        $address = $lent?->address ?? 0;
+
+        if (($address === 0) && ((vkMapMemory($this->api->device(), $into[1], 0, $size, 0, $address) !== VK_SUCCESS) || (($address ?? 0) === 0))) {
+            $this->discard([$into]);
+
+            return null;
+        }
+
+        $this->inOrder($commands);
+        vkCmdCopyBuffer($commands, $native[0], $into[0], 1, [self::copy(0, 0, $size)]);
+        $read = $this->api->written($into[0], VK_ACCESS_HOST_READ_BIT);
+        vkCmdPipelineBarrier($commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, [], 1, [$read], 0, []);
+        $start = $this->frame->start();
+        $results = new VulkanLent($into[0], $into[1], $address, $bytes, $start ?? 0);
+
+        if (is_null($start)) {
+            $this->freeRead($results);
+
+            return null;
+        }
+
+        return $results;
+    }
+
+    protected function endRead(mixed $read, bool $waits): MemorySpan|false|null
+    {
+        $answer = $this->frame->outcome($read->start, $waits);
+
+        if (!is_null($answer) && ($answer !== VK_SUCCESS)) {
+            $this->bridge->logFailure("Painter [{$this->name}] could not read a buffer back, VkResult {$answer}.");
+        }
+
+        return match ($answer) {
+            null => null,
+            VK_SUCCESS => new MemorySpan($read->address, $read->bytes),
+            default => false,
+        };
+    }
+
+    protected function freeRead(mixed $read): void
+    {
+        if (!is_null($this->api->device())) {
+            vkUnmapMemory($this->api->device(), $read->memory);
+            $this->discard([[$read->buffer, $read->memory]]);
+        }
+    }
+
+    /**
+     * The commands a write or a compute is recorded into, in a frame and outside one alike. Outside
+     * one they wait there for a read back, for the next frame, or for whatever must run after them.
+     */
+    private function recorded(): ?VkCommandBuffer
+    {
+        $this->ahead = $this->status() !== PaintingStatus::PAINTING;
+
+        return $this->ready() ? $this->frame->commands() : null;
+    }
+
+    /**
+     * Runs what was recorded outside a frame: something that runs at once comes after it.
+     */
+    private function catchUp(): void
+    {
+        if ($this->ahead && $this->frame->recording()) {
+            $this->frame->finish();
+            $this->frameDone();
+        }
+
+        $this->ahead = false;
+    }
+
+    /**
+     * Waits until nothing the painter was asked for is in use, so what it used can be destroyed.
+     */
+    private function idle(): void
+    {
+        $this->catchUp();
+        vkDeviceWaitIdle($this->api->device());
+    }
+
+    /**
+     * What was written before is there for what comes after, whichever of a copy and a shader each is.
+     */
+    private function inOrder(VkCommandBuffer $commands): void
+    {
+        $stages = VK_PIPELINE_STAGE_TRANSFER_BIT | $this->shaderStages();
+        $barrier = new VkMemoryBarrier();
+        $barrier->srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        $barrier->dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+            | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+        vkCmdPipelineBarrier($commands, $stages, $stages, 0, 1, [$barrier], 0, [], 0, []);
+    }
+
+    private function shaderStages(): int
+    {
+        return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     }
 
     /**
@@ -596,7 +913,7 @@ class VulkanPainter extends ShaderPainter
     protected function freeMemory(PixelMemory $memory): void
     {
         if (isset($this->memories[$memory->address]) && !is_null($this->api->device())) {
-            vkDeviceWaitIdle($this->api->device());
+            $this->idle();
             $this->unmap($memory->address);
         }
     }
@@ -609,6 +926,7 @@ class VulkanPainter extends ShaderPainter
             return false;
         }
 
+        $this->ahead = false;
         $this->pass = ['target' => $target, 'clear' => array_values($clear), 'draws' => []];
 
         return true;
@@ -895,11 +1213,14 @@ class VulkanPainter extends ShaderPainter
 
         $bindings = array_keys($draw->textures);
         sort($bindings);
-        $layout = $this->pipelines->layout($bindings);
+        $buffers = array_map(fn (array $native) => $native[0], $draw->buffers);
+        $stored = array_keys($buffers);
+        sort($stored);
+        $layout = $this->pipelines->layout($bindings, $stored);
         $made = VK_SUCCESS;
         $pipeline = is_null($layout) ? null : $this->pipelines->pipeline($draw, $bindings, $layout[1], $made, ($target instanceof VulkanShapedTarget) ? $target : null);
         [$block, $block_at] = $placed['values'] ?? [$this->frame->anyData(), 0];
-        $set = (is_null($pipeline) || is_null($block)) ? null : $this->pipelines->set($layout[0], $bindings, $block, $placed['range'], $draw->textures);
+        $set = (is_null($pipeline) || is_null($block)) ? null : $this->pipelines->set($layout[0], $bindings, $block, $placed['range'], $draw->textures, $buffers);
 
         if (is_null($set)) {
             $this->bridge->logFailure("Painter [{$this->name}] could not make a Vulkan pipeline or descriptor set for a draw, VkResult {$made}.");
@@ -942,18 +1263,18 @@ class VulkanPainter extends ShaderPainter
      *
      * @return array{0: VkBuffer, 1: VkDeviceMemory}|null
      */
-    private function upload(string|MemorySpan $data, int $usage, int $read_as, string $what): ?array
+    private function upload(string|MemorySpan $data, int $usage, int $read_as, string $what, int $read_in = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT): ?array
     {
         $length = ($data instanceof MemorySpan) ? $data->length : strlen($data);
         $made = $this->ready()
             ? $this->api->buffer(intdiv($length + 3, 4) * 4, $usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
             : null;
         $staged = null;
-        $ran = is_null($made) ? null : $this->frame->atOnce(function (VkCommandBuffer $commands) use ($made, $data, $read_as, &$staged): void {
+        $ran = is_null($made) ? null : $this->frame->atOnce(function (VkCommandBuffer $commands) use ($made, $data, $read_as, $read_in, &$staged): void {
             // A string is padded to whole words, which its buffer has room for; a span is read for its length and no further.
             $staged = $this->recordWrite($commands, $made[0], 0, is_string($data) ? VulkanShapes::padded($data) : $data);
             vkCmdPipelineBarrier(
-                $commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, [],
+                $commands, VK_PIPELINE_STAGE_TRANSFER_BIT, $read_in, 0, 0, [],
                 1, [$this->api->written($made[0], $read_as)], 0, [],
             );
         });
@@ -1009,6 +1330,7 @@ class VulkanPainter extends ShaderPainter
             return !is_null($staged);
         }
 
+        $this->catchUp();
         $staged = null;
         $ran = $this->frame->atOnce(function (VkCommandBuffer $commands) use ($record, &$staged): void {
             $staged = $record($commands);
@@ -1080,6 +1402,73 @@ class VulkanPainter extends ShaderPainter
         vkCmdCopyBuffer($commands, $staging[0], $into, count($copies), $copies);
 
         return [$staging];
+    }
+
+    /**
+     * Records the writing of whole rows into an image of whole numbers, through a staging buffer, and
+     * makes it ready for both stages to read. $layout is the one the image is in: undefined for one
+     * just made, which holds nothing yet.
+     *
+     * @return list<array{0: VkBuffer, 1: VkDeviceMemory}>|null the staging buffers to let go once the
+     *         commands have run; null when the device made none, and for a span of fewer than 4 bytes
+     */
+    private function recordRows(
+        VkCommandBuffer $commands,
+        VkImage $into,
+        string|MemorySpan $bytes,
+        int $width,
+        int $row,
+        int $rows,
+        int $layout,
+    ): ?array {
+        $length = ($bytes instanceof MemorySpan) ? $bytes->length : strlen($bytes);
+
+        // The device reads memory in whole words, and nothing is read past a span's end.
+        if (($bytes instanceof MemorySpan) && ($length < 4)) {
+            return null;
+        }
+
+        $staging = $this->api->buffer(
+            intdiv($length + 3, 4) * 4,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        );
+        $staged = is_null($staging) ? null : $this->recordWrite($commands, $staging[0], 0, is_string($bytes) ? VulkanShapes::padded($bytes) : $bytes);
+
+        if (is_null($staged)) {
+            $this->discard(is_null($staging) ? [] : [$staging]);
+
+            return null;
+        }
+
+        $stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        $fresh = $layout === VK_IMAGE_LAYOUT_UNDEFINED;
+        $copy = new VkBufferImageCopy();
+        $copy->imageSubresource->aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        $copy->imageSubresource->layerCount = 1;
+        $copy->imageOffset->y = $row;
+        [$copy->imageExtent->width, $copy->imageExtent->height, $copy->imageExtent->depth] = [$width, $rows, 1];
+        vkCmdPipelineBarrier(
+            $commands, $fresh ? VK_PIPELINE_STAGE_TRANSFER_BIT : ($stages | VK_PIPELINE_STAGE_TRANSFER_BIT), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, [],
+            1, [$this->api->written($staging[0], VK_ACCESS_TRANSFER_READ_BIT)],
+            1, [$this->api->barrier($into, $layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, $fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT)],
+        );
+        vkCmdCopyBufferToImage($commands, $staging[0], $into, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, [$copy]);
+        vkCmdPipelineBarrier(
+            $commands, VK_PIPELINE_STAGE_TRANSFER_BIT, $stages, 0, 0, [], 0, [],
+            1, [$this->api->barrier($into, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)],
+        );
+
+        return [...$staged, $staging];
+    }
+
+    private static function dataFormat(DataFormat $format): int
+    {
+        return match ($format) {
+            DataFormat::UBYTE => VK_FORMAT_R8_UINT,
+            DataFormat::UBYTE_4 => VK_FORMAT_R8G8B8A8_UINT,
+            DataFormat::SHORT => VK_FORMAT_R16_SINT,
+        };
     }
 
     private static function copy(int $from, int $to, int $size): VkBufferCopy

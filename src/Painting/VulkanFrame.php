@@ -2,6 +2,8 @@
 
 namespace Jovian\Graphics\Vulkan\Painting;
 
+use Closure;
+use VkFence;
 use VkBuffer;
 use VkCommandPool;
 use VkDeviceMemory;
@@ -20,6 +22,14 @@ final class VulkanFrame
     private ?VkCommandBuffer $setup = null;
     private bool $recording = false;
 
+    /** Raised once the device has run what start() handed it; null when nothing is out. */
+    private ?VkFence $running = null;
+
+    private int $started = 0;
+
+    /** @var array<int, int> Vulkan's answer for each start nobody has asked about yet, by its number */
+    private array $outcomes = [];
+
     /** @var list<array{0: VkBuffer, 1: VkDeviceMemory, 2: int}> with their sizes, each at least twice the one before */
     private array $data = [];
     private int $data_index = 0;
@@ -27,6 +37,7 @@ final class VulkanFrame
 
     public function __construct(
         private readonly VulkanPaintingAPI $api,
+        private readonly Closure $ran,
     ) {}
 
     /**
@@ -75,6 +86,9 @@ final class VulkanFrame
         }
 
         if (!$this->recording) {
+            // The one buffer is recorded again only once the device is through with it.
+            $this->look(true);
+
             if (!$this->api->begin($this->commands)) {
                 return null;
             }
@@ -94,19 +108,90 @@ final class VulkanFrame
     public function finish(array $wait = [], array $signal = []): int
     {
         if (!$this->recording) {
+            $this->look(true);
+
             return VK_SUCCESS;
         }
 
         $this->recording = false;
         $results = $this->api->run($this->commands, $wait, $signal);
+        $this->trim();
 
+        return $results;
+    }
+
+    /**
+     * Whether commands are recorded that the device was not handed yet.
+     */
+    public function recording(): bool
+    {
+        return $this->recording;
+    }
+
+    /**
+     * Hands the device what is recorded and waits for none of it: a number to ask outcome() by, or
+     * null when nothing is recorded or Vulkan did not take it.
+     */
+    public function start(): ?int
+    {
+        if (!$this->recording) {
+            return null;
+        }
+
+        $this->recording = false;
+        $this->running = $this->api->start($this->commands);
+
+        return is_null($this->running) ? null : ++$this->started;
+    }
+
+    /**
+     * Vulkan's answer for a start(), asked for once; null while the device is still running it, which
+     * it never is with $waits.
+     */
+    public function outcome(int $start, bool $waits): ?int
+    {
+        if ($start === $this->started) {
+            $this->look($waits);
+        }
+
+        $results = $this->outcomes[$start] ?? null;
+        unset($this->outcomes[$start]);
+
+        return $results;
+    }
+
+    /**
+     * Whether the device has run what start() handed it: what it used is given back then, once.
+     */
+    private function look(bool $waits): void
+    {
+        if (is_null($this->running)) {
+            return;
+        }
+
+        $answer = $waits
+            ? vkWaitForFences($this->api->device(), 1, [$this->running], true, PHP_INT_MAX)
+            : vkGetFenceStatus($this->api->device(), $this->running);
+
+        if ($answer !== VK_NOT_READY) {
+            vkDestroyFence($this->api->device(), $this->running, 0);
+            $this->running = null;
+            $this->outcomes[$this->started] = $answer;
+            $this->trim();
+            ($this->ran)();
+        }
+    }
+
+    /**
+     * Lets go every data buffer but the largest, once the device has read them.
+     */
+    private function trim(): void
+    {
         while (count($this->data) > 1) {
             [$buffer, $memory] = array_shift($this->data);
             vkDestroyBuffer($this->api->device(), $buffer, 0);
             vkFreeMemory($this->api->device(), $memory, 0);
         }
-
-        return $results;
     }
 
     /**
@@ -180,6 +265,8 @@ final class VulkanFrame
         $device = $this->api->device();
 
         if (!is_null($device)) {
+            $this->look(true);
+
             foreach ($this->data as [$buffer, $memory]) {
                 vkDestroyBuffer($device, $buffer, 0);
                 vkFreeMemory($device, $memory, 0);
@@ -195,5 +282,6 @@ final class VulkanFrame
         $this->commands = null;
         $this->setup = null;
         $this->recording = false;
+        $this->outcomes = [];
     }
 }

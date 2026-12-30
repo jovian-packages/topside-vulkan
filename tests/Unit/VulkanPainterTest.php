@@ -1,6 +1,8 @@
 <?php
 
 use Surface\Painting\Testing\SceneLog;
+use Surface\Painting\Testing\DataCheck;
+use Surface\Painting\Testing\ComputeCheck;
 use Surface\Painting\Testing\RoleShaders;
 use Surface\Painting\Testing\MemoryImage;
 use Surface\Contracts\Drawing\MemorySpan;
@@ -637,3 +639,28 @@ it('draws into a target of a drawer\'s own on a painting thread and shows it har
         ], $run['output']);
 })->skip(!extension_loaded('parallel'), 'A painting thread needs ext-parallel, which a thread-safe PHP loads.');
 
+it('reads data by element in both stages, from bytes and by address, and written over in place', function () {
+    $log = new SceneLog();
+    $bridge = new VulkanPaintingBridge(makeVulkanApp($log));
+    expect($bridge->bringOnline())->toBeTrue();
+
+    try {
+        expect(DataCheck::pictures($bridge->painter('data')))->toBe(DataCheck::expected())
+            ->and($log->warnings())->toBe([]);
+    } finally {
+        expect($bridge->takeOffline())->toBeTrue();
+    }
+});
+
+it('computes, reads what it computed back, and draws from it, in the order it is asked', function () {
+    $log = new SceneLog();
+    $bridge = new VulkanPaintingBridge(makeVulkanApp($log));
+    expect($bridge->bringOnline())->toBeTrue();
+
+    try {
+        expect(ComputeCheck::answers($bridge->painter('compute')))->toBe(ComputeCheck::expected())
+            ->and($log->warnings())->toBe([]);
+    } finally {
+        expect($bridge->takeOffline())->toBeTrue();
+    }
+});

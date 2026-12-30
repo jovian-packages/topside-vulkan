@@ -31,7 +31,11 @@ final class ReferenceCompiler implements ShaderCompiler
 
         $input = new \glslang_input_t();
         $input->language = GLSLANG_SOURCE_GLSL;
-        $input->stage = $source->stage === ShaderStage::VERTEX ? GLSLANG_STAGE_VERTEX : GLSLANG_STAGE_FRAGMENT;
+        $input->stage = match ($source->stage) {
+            ShaderStage::VERTEX => GLSLANG_STAGE_VERTEX,
+            ShaderStage::FRAGMENT => GLSLANG_STAGE_FRAGMENT,
+            ShaderStage::COMPUTE => GLSLANG_STAGE_COMPUTE,
+        };
         $input->client = GLSLANG_CLIENT_VULKAN;
         $input->client_version = GLSLANG_TARGET_VULKAN_1_0;
         $input->target_language = GLSLANG_TARGET_SPV;

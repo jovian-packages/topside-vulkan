@@ -64,3 +64,4 @@ sources:
 [^output]: VulkanOutput
 [^window]: VulkanWindow
 [^bridge]: VulkanPaintingBridge
+The bridge probes availability before opening a window. Set VULKAN_PREFER to cpu or gpu to rank suitable devices. VULKAN_DEVICE filters by name first.

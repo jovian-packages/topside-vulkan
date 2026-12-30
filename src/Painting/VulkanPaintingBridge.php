@@ -2,12 +2,58 @@
 
 namespace Jovian\Graphics\Vulkan\Painting;
 
+use Surface\Contracts\Painting\OffersCompute;
 use Surface\Painting\PaintingLibraryConnectionBridge;
 use Surface\Contracts\Painting\Painter as PainterContract;
 use Jovian\Graphics\Vulkan\Providers\VulkanServiceProvider;
 
-class VulkanPaintingBridge extends PaintingLibraryConnectionBridge
+class VulkanPaintingBridge extends PaintingLibraryConnectionBridge implements \Surface\Contracts\Painting\StatesItsNeeds, OffersCompute
 {
+    public function needs(): array
+    {
+        return ['ext-vulkan', 'Vulkan loader', 'graphics queue and driver API >= '.$this->minimum()];
+    }
+
+    private function minimum(): int
+    {
+        return (int) ($this->app['config']['painting.libraries.vulkan.minimum'] ?? 4198400);
+    }
+
+    private function start(VulkanPaintingAPI $api): ?string
+    {
+        $named = $this->app['config']['painting.libraries.vulkan.device'] ?? null;
+        $prefer = $this->app['config']['painting.libraries.vulkan.prefer'] ?? null;
+        return $api->open(is_string($named) ? $named : null, $this->asksForDepth(), $prefer, $this->minimum());
+    }
+
+    private function hasLoader(): bool
+    {
+        try {
+            return vkGetInstanceProcAddr(null, 'vkCreateInstance') !== 0;
+        } catch (\Error) {
+            return false;
+        }
+    }
+
+    public function unmet(): ?string
+    {
+        if (!$this->api->available()) {
+            return 'Install ext-vulkan. The extension is missing.';
+        }
+        if (!$this->hasLoader()) {
+            return 'Install a Vulkan loader. No compatible library was found.';
+        }
+        if ($this->occupied()) {
+            return null;
+        }
+        $probe = new VulkanPaintingAPI();
+        try {
+            return $this->start($probe);
+        } finally {
+            $probe->close();
+        }
+    }
+
     public function bringOnline(): bool
     {
         /** @var VulkanPaintingAPI $api */
@@ -23,8 +69,8 @@ class VulkanPaintingBridge extends PaintingLibraryConnectionBridge
             return true;
         }
 
-        $named = $this->app['config']['painting.libraries.vulkan.device'] ?? null;
-        $refusal = $api->open(is_string($named) ? $named : null, $this->asksForDepth());
+        $refusal = !$this->hasLoader()
+            ? 'Vulkan loader missing or incomplete' : $this->start($api);
 
         if (!is_null($refusal)) {
             $this->logFailure("Vulkan painting library is not available: {$refusal}.");
