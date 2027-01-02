@@ -19,7 +19,7 @@ sources:
 ---
 # Offscreen suite
 
-Load vulkan, glslang, blend2d and posi 0.12.x in the CLI configuration inherited by child processes. Use DejaVu Sans on Linux and the system Helvetica collection on macOS. From the package root make a fresh copy for testing.
+Load vulkan, glslang and posi 0.12.x in the CLI configuration inherited by child processes. From the package root make a fresh copy for testing.
 
 ```bash
 workbench="$(mktemp -d)"
@@ -29,7 +29,7 @@ composer update --prefer-stable --no-interaction --no-progress
 php -d memory_limit=128M vendor/bin/pest --ci
 ```
 
-The fixtures compile Topside's GLSL 450 reference shaders to SPIR-V with glslang. Blend2D shapes a line and renders the independent reference frame. The masked Vulkan output must agree within one level per channel. POSI copies rows from mapped memory using the reported pitch.
+The fixtures compile Topside's GLSL 450 reference shaders to SPIR-V with glslang. Topside's GlyphCheck draws runs of boxes from their shapes and looks at pixels whose color is known. No font is read. POSI copies rows from mapped memory using the reported pitch.
 
 # Device coverage
 
@@ -37,10 +37,10 @@ Set `VULKAN_DEVICE` to a substring of the physical device name. On the fnk Pi ru
 
 | Device capabilities | Tests exercised |
 |---|---|
-| All devices | Render into memory lent by the painter and verify its pixels. Depth tested and written, culling by facing, indexed draws, a mesh and index data from memory and written over, a texture read hard-edged and smooth, and targets of a caller's own shape, all in lent memory. |
-| All devices plus ZTS and parallel | Shaders taken by promise, a package's drawer drawing a mesh, and a drawer's own target shown at twice its size, on a painting thread, in lent memory. |
-| Host image copies | Run shared scenes, with and without depth asked for, text and an instanced custom shader with textures and a capture in caller-owned memory. |
-| Host image copies plus ZTS and parallel | Repeat scenes and text on a painting thread, including compilation there. |
+| All devices | Render into memory lent by the painter and verify its pixels. Text from the shapes of its glyphs. Depth tested and written, culling by facing, indexed draws, a mesh and index data from memory and written over, a texture read hard-edged and smooth, and targets of a caller's own shape, all in lent memory. |
+| All devices plus ZTS and parallel | Text, shaders taken by promise, a package's drawer drawing a mesh, and a drawer's own target shown at twice its size, on a painting thread, in lent memory. |
+| Host image copies | Run shared scenes, with and without depth asked for, and an instanced custom shader with textures and a capture in caller-owned memory. |
+| Host image copies plus ZTS and parallel | Repeat scenes on a painting thread, including compilation there. |
 | No host image copies | Verify refusal of caller-owned memory and the logged explanation. |
 
 # One macOS window

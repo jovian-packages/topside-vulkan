@@ -26,19 +26,18 @@
     "require": {
         "php": "~8.4.27||^8.5.12",
         "ext-vulkan": "^0.12.1",
-        "venusian-surface/contracts": "^0.12.3",
-        "venusian-surface/drawing": "^0.12.3",
-        "venusian-surface/painting": "^0.12.3",
+        "venusian-surface/contracts": "^0.12.5",
+        "venusian-surface/drawing": "^0.12.5",
+        "venusian-surface/painting": "^0.12.5",
         "venusian-voyager/contracts": "^0.12.1",
         "venusian-voyager/nuts-and-bolts": "^0.12.1"
     },
     "require-dev": {
-        "ext-blend2d": "^0.12.0",
         "ext-glslang": "^0.12.0",
         "ext-posi": "^0.12.0",
         "pestphp/pest": "^5",
         "venusian/framework": "^0.12.1",
-        "venusian/topside": "^0.12.3"
+        "venusian/topside": "^0.12.5"
     },
     "suggest": {
         "ext-metal": "On macOS, to draw on a window: the CAMetalLayer a Vulkan surface is made on.",

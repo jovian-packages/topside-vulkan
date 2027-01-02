@@ -12,11 +12,10 @@ use Surface\Painting\Testing\SceneCheck;
 use Surface\Painting\Testing\SamplePoint;
 use Surface\Contracts\Drawing\Commands\BlendMode;
 use Surface\Painting\Testing\RoleShaders;
+use Surface\Painting\Testing\BoxGlyphsServiceProvider;
 use Surface\Painting\PaintingServiceProvider;
 use Jovian\Graphics\Vulkan\Providers\VulkanServiceProvider;
 use Jovian\Graphics\Vulkan\Tests\Fixtures\SceneProvider;
-use Jovian\Graphics\Vulkan\Tests\Fixtures\TextLine;
-use Surface\Contracts\Drawing\Commands\FontSource;
 
 function makeVulkanApp(?object $log = null): RenderedInstance
 {
@@ -41,22 +40,15 @@ function makeVulkanApp(?object $log = null): RenderedInstance
     return $app;
 }
 
+/** An app whose text is BoxGlyphs: runs of boxes whose every pixel is known, drawn from their shapes. */
 function makeVulkanTextApp(?object $log = null): RenderedInstance
 {
     $app = makeVulkanApp($log);
     $app['config']['painting.default'] = 'vulkan';
-    $app['config']['painting.text'] = 'blend2d';
+    $app['config']['painting.text'] = 'boxes';
+    $app->register(BoxGlyphsServiceProvider::class);
 
     return $app;
-}
-
-function bodyLine(): TextLine
-{
-    $font = PHP_OS_FAMILY === 'Darwin'
-        ? '/System/Library/Fonts/Helvetica.ttc'
-        : '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
-
-    return new TextLine(new FontSource($font), 32.0, 'Hamburgefonstiv 0123');
 }
 
 /**

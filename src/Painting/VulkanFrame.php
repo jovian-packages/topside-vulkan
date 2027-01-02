@@ -11,9 +11,9 @@ use VkCommandBuffer;
 use VkCommandBufferAllocateInfo;
 
 /**
- * One painter's commands: the buffer a frame is recorded into and submitted from once, a second
- * buffer for what must run at once, and the data buffers a frame's vertices and values are written
- * into before the pass that reads them.
+ * One painter's commands: the buffer a frame is recorded into, a second for what must be there before
+ * any of it, such as an upload, and the data buffers a frame's vertices and values are written into
+ * before the pass that reads them. A frame goes to the device once, with both.
  */
 final class VulkanFrame
 {
@@ -21,6 +21,9 @@ final class VulkanFrame
     private ?VkCommandBuffer $commands = null;
     private ?VkCommandBuffer $setup = null;
     private bool $recording = false;
+
+    /** Whether the second buffer holds what the device was not handed yet. */
+    private bool $preparing = false;
 
     /** Raised once the device has run what start() handed it; null when nothing is out. */
     private ?VkFence $running = null;
@@ -102,19 +105,19 @@ final class VulkanFrame
     }
 
     /**
-     * Submits the frame's commands and waits for the device to run them, then lets go every data
-     * buffer but the largest; Vulkan's answer, VK_SUCCESS when nothing was recorded.
+     * Submits what goes before the frame and the frame's commands and waits for the device to run them,
+     * then lets go every data buffer but the largest; Vulkan's answer, VK_SUCCESS when nothing was
+     * recorded.
      */
     public function finish(array $wait = [], array $signal = []): int
     {
-        if (!$this->recording) {
+        if (!$this->recording()) {
             $this->look(true);
 
             return VK_SUCCESS;
         }
 
-        $this->recording = false;
-        $results = $this->api->run($this->commands, $wait, $signal);
+        $results = $this->api->run($this->takeRecorded(), $wait, $signal);
         $this->trim();
 
         return $results;
@@ -125,7 +128,22 @@ final class VulkanFrame
      */
     public function recording(): bool
     {
-        return $this->recording;
+        return $this->recording || $this->preparing;
+    }
+
+    /**
+     * The buffers that hold something, in the order the device is to run them, which are then no longer
+     * recorded into.
+     *
+     * @return list<VkCommandBuffer>
+     */
+    private function takeRecorded(): array
+    {
+        $results = [...($this->preparing ? [$this->setup] : []), ...($this->recording ? [$this->commands] : [])];
+        $this->preparing = false;
+        $this->recording = false;
+
+        return $results;
     }
 
     /**
@@ -134,12 +152,11 @@ final class VulkanFrame
      */
     public function start(): ?int
     {
-        if (!$this->recording) {
+        if (!$this->recording()) {
             return null;
         }
 
-        $this->recording = false;
-        $this->running = $this->api->start($this->commands);
+        $this->running = $this->api->start($this->takeRecorded());
 
         return is_null($this->running) ? null : ++$this->started;
     }
@@ -195,20 +212,39 @@ final class VulkanFrame
     }
 
     /**
-     * Records into the second command buffer, submits it and waits: an upload, or a new target's
-     * first clear, which what the frame records afterwards relies on. Vulkan's answer.
+     * Records what must be there before anything the frame does: an upload, or a new target's first
+     * clear. For a frame it waits in the second buffer and goes to the device ahead of the frame's
+     * commands, in the same submission. With $alone it is submitted now and waited for. Vulkan's answer,
+     * which for a frame is only that it is recorded.
      *
      * @param callable(VkCommandBuffer): void $record
      */
-    public function atOnce(callable $record): int
+    public function beforehand(callable $record, bool $alone): int
     {
-        if (!$this->ready() || !$this->api->begin($this->setup)) {
+        if (!$this->ready()) {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        if (!$this->preparing) {
+            // The device may still be running what it was handed without waiting, this buffer among it.
+            $this->look(true);
+
+            if (!$this->api->begin($this->setup)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+
+            $this->preparing = true;
         }
 
         $record($this->setup);
 
-        return $this->api->run($this->setup);
+        if (!$alone) {
+            return VK_SUCCESS;
+        }
+
+        $this->preparing = false;
+
+        return $this->api->run([$this->setup]);
     }
 
     /**
@@ -282,6 +318,7 @@ final class VulkanFrame
         $this->commands = null;
         $this->setup = null;
         $this->recording = false;
+        $this->preparing = false;
         $this->outcomes = [];
     }
 }

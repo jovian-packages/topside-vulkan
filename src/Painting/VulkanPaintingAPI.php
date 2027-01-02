@@ -456,12 +456,15 @@ class VulkanPaintingAPI extends PaintingAPI
     }
 
     /**
-     * Ends the buffer, submits it and waits until the device has run it; the VkResult that stopped it,
-     * or VK_SUCCESS. $wait and $signal are the semaphores a frame shown on a window waits on and raises.
+     * Ends the buffers, submits them together and waits until the device has run them in their order;
+     * the VkResult that stopped it, or VK_SUCCESS. $wait and $signal are the semaphores a frame shown on
+     * a window waits on and raises.
+     *
+     * @param non-empty-list<VkCommandBuffer> $commands
      */
-    public function run(VkCommandBuffer $commands, array $wait = [], array $signal = []): int
+    public function run(array $commands, array $wait = [], array $signal = []): int
     {
-        $ended = vkEndCommandBuffer($commands);
+        $ended = $this->end($commands);
 
         if ($ended !== VK_SUCCESS) {
             return $ended;
@@ -471,8 +474,8 @@ class VulkanPaintingAPI extends PaintingAPI
         $submit->waitSemaphoreCount = count($wait);
         $submit->pWaitSemaphores = $wait;
         $submit->pWaitDstStageMask = array_fill(0, count($wait), VK_PIPELINE_STAGE_TRANSFER_BIT);
-        $submit->commandBufferCount = 1;
-        $submit->pCommandBuffers = [$commands];
+        $submit->commandBufferCount = count($commands);
+        $submit->pCommandBuffers = $commands;
         $submit->signalSemaphoreCount = count($signal);
         $submit->pSignalSemaphores = $signal;
 
@@ -487,20 +490,39 @@ class VulkanPaintingAPI extends PaintingAPI
     }
 
     /**
-     * Ends the buffer and submits it, waiting for nothing: the fence the device raises once it has run
-     * it, or null when it was not submitted.
+     * Ends the buffers and submits them together, waiting for nothing: the fence the device raises once
+     * it has run them in their order, or null when they were not submitted.
+     *
+     * @param non-empty-list<VkCommandBuffer> $commands
      */
-    public function start(VkCommandBuffer $commands): ?VkFence
+    public function start(array $commands): ?VkFence
     {
-        if (vkEndCommandBuffer($commands) !== VK_SUCCESS) {
+        if ($this->end($commands) !== VK_SUCCESS) {
             return null;
         }
 
         $submit = new VkSubmitInfo();
-        $submit->commandBufferCount = 1;
-        $submit->pCommandBuffers = [$commands];
+        $submit->commandBufferCount = count($commands);
+        $submit->pCommandBuffers = $commands;
 
         return $this->fenced($submit)[1];
+    }
+
+    /**
+     * Ends every buffer; the first VkResult that refused one, or VK_SUCCESS.
+     *
+     * @param list<VkCommandBuffer> $commands
+     */
+    private function end(array $commands): int
+    {
+        $results = VK_SUCCESS;
+
+        foreach ($commands as $buffer) {
+            $ended = vkEndCommandBuffer($buffer);
+            $results = ($results === VK_SUCCESS) ? $ended : $results;
+        }
+
+        return $results;
     }
 
     /**

@@ -1,5 +1,10 @@
 # Log
 
+## 2027-01-01
+
+* **Uploads go with the frame.** An image, a mesh, data and a new target's first clear were each submitted and waited for alone, in a frame too: forty new lines of text were forty waits. In a frame they are now recorded into the second command buffer and submitted ahead of the frame's commands, in the one submission. Outside a frame they run at once as before. `upload()` records no barrier for a write it refused, and `show()` makes sure the commands went before it lets staging buffers go. [painter](architecture/painter.md)
+* **Text from the shapes of its glyphs**, to Topside 0.12.5. Nothing in the painter's drawing changed for it: the text library supplies shapes and a font shader, and `ShaderPainter` draws an instance a glyph. The suite's Blend2D fixtures are gone with the masks; Topside's `GlyphCheck` runs inline and on a painting thread. On PHP 8.6.1 ZTS on an NVIDIA GeForce RTX 5070 Ti: 15 passed and 1 skipped, and the seven tests in lent memory drew nothing from the validation layer. Forty moving lines at 1920 by 1080, set by HarfBuzz, take 0.93 ms a frame, and took 32.2 as masks; with every line new, 5.3 and 32.5.
+
 ## 2026-12-30
 
 * **Compute**, for Topside's `Computes`, which the bridge says it offers: storage buffers, a compute pipeline and dispatch, recorded with the frame's commands in a frame and ahead of what comes next outside one. A read back is submitted without waiting, into a buffer kept mapped, and a fence says when it is there. A queue that runs no compute refuses with the reason. Passed on `gamingpc`'s graphics card, on llvmpipe, on `jetson-zts` and on a Pi 5; the Pi 5 also runs `DataCheck` now.

@@ -12,8 +12,7 @@
 # The extensions come from the php-io-extensions repository for both. A PHP or an extension that is
 # not packaged fails the job.
 #
-# glslang compiles the suite's shaders, Blend2D shapes its text in DejaVu Sans and POSI holds its
-# pixels. Vulkan is llvmpipe, Mesa's software device. The suite draws offscreen.
+# glslang compiles the suite's shaders and POSI holds its pixels. Vulkan is llvmpipe, Mesa's software device. The suite draws offscreen.
 #
 # The shared scenes need a device with host image copies, and a device without them fails the PHP:
 # their tests would skip. A thread-safe PHP also gets ext-parallel, on which the painting-thread test
@@ -63,9 +62,6 @@ for series in $SERIES_LIST; do
 done
 apt-get update -qq
 
-# The font the suite sets text in.
-package fonts-dejavu-core
-[[ -r /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]] || { echo "fonts-dejavu-core installed no DejaVuSans.ttf" >&2; exit 1; }
 # Mesa's software Vulkan.
 package libvulkan1 mesa-vulkan-drivers
 
@@ -106,7 +102,7 @@ run_cell() {
         echo PHP_VERSION, ", ", PHP_INT_SIZE * 8, "-bit";')" || return 1
     echo "PHP $version $ts"
 
-    extensions="vulkan glslang blend2d posi"
+    extensions="vulkan glslang posi"
     [[ "$ts" == nts ]] || extensions+=" parallel"
     for ext in $extensions; do
         package "$php-$ext" || return 1

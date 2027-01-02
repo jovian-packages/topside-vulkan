@@ -12,7 +12,7 @@
 # linked, Homebrew installs the keg, cannot link it, and reports that as a failure, while this
 # script runs each PHP from its own keg.
 #
-# glslang compiles the suite's shaders, Blend2D shapes its text and POSI holds its pixels. Vulkan is
+# glslang compiles the suite's shaders and POSI holds its pixels. Vulkan is
 # Lavapipe, Mesa's software device, as in ext-vulkan's own CI: a runner has no reliable Metal device,
 # and PHP crashed in the suite on MoltenVK in a virtual machine. MoltenVK stays what the tap's
 # formula brings and what a user runs. The suite draws offscreen; the window test under

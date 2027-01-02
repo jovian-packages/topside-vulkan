@@ -73,14 +73,14 @@ A painter also draws with a shader of the caller's own, through `DrawsMeshes`: `
 - **Passes.** A pass's draws are kept until it ends, then its vertices and values are written into the frame's data buffer with `vkCmdUpdateBuffer` and the render pass after them. A frame's commands are submitted once, when it is shown or read.
 - **Bindings.** A shader's block is at binding 0 of set 0 and each texture at the binding the draw brings it at, as a combined image sampler.
 - **On a window.** A surface whose API name is null or `vulkan`, with an `X11_WINDOW`, `WAYLAND_SURFACE`, `COCOA_LAYER`, `COCOA_VIEW` or `COCOA_WINDOW` handle. On macOS the surface uses the host's Metal layer or one the painter adds beneath it. The present mode is FIFO. The package adds no frame pacing.
-- **Text.** The painter opens no font. The library `config.painting.text` names sets the text, for example `blend2d`, and its own painter makes each line a mask that is drawn with the `MASK` role's shader. A colour glyph is drawn in the line's colour. Text whose scale or rotation changes every frame is made again every frame.
+- **Text.** The painter makes each glyph's pixels on the graphics card. The library `config.painting.text` names sets the text and hands over the shapes of its glyphs, which are uploaded once, and its font shader; [jovian/topside-harfbuzz](https://github.com/jovian-packages/topside-harfbuzz) is one. A line that moves, turns or grows is drawn from what is there already. A library that supplies no shapes, such as `blend2d`, draws no text here, and the reason is logged.
 - **Threads.** Painters may run on a painting thread. They never run in a worker process.
 - **Blend modes.** NORMAL, SCREEN and ADD use native blend factors. Other modes draw as NORMAL and are logged once.
 - **Refusals.** A draw whose role has no shader draws nothing and is logged once. A source that is not whole words, a device with no stencil format, and a surface the device cannot present to are refused and logged.
 
 ## Testing
 
-Load the 0.12 releases of `ext-vulkan`, `ext-glslang`, `ext-blend2d` and `ext-posi`. Linux fixtures use DejaVu Sans. From a disposable checkout run
+Load the 0.12 releases of `ext-vulkan`, `ext-glslang` and `ext-posi`. From a disposable checkout run
 
 ```bash
 composer install
